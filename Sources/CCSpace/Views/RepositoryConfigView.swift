@@ -616,7 +616,6 @@ struct RepositorySettingsSection: View {
                     Text(repository.gitURL)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
                 }
 
                 Spacer(minLength: 8)
@@ -675,6 +674,20 @@ struct RepositorySettingsSection: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: isJustAdded)
+        .contextMenu {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(repository.effectiveDirectoryName, forType: .string)
+            } label: {
+                Label("复制目录名称", systemImage: "doc.on.clipboard")
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(repository.gitURL, forType: .string)
+            } label: {
+                Label("复制仓库地址", systemImage: "link")
+            }
+        }
     }
 
     private func removeRepository(_ id: UUID) {

@@ -383,7 +383,7 @@ final class WorkplaceStore: ObservableObject {
                 status: .idle,
                 localPath: try Self.repositoryPath(
                     workplacePath: path,
-                    repositoryName: repository.repoName
+                    repositoryName: repository.effectiveDirectoryName
                 ),
                 lastError: nil,
                 lastSyncedAt: nil
@@ -425,7 +425,7 @@ final class WorkplaceStore: ObservableObject {
                 }
                 guard let localPath = try? Self.repositoryPath(
                     workplacePath: workplace.path,
-                    repositoryName: repository.repoName
+                    repositoryName: repository.effectiveDirectoryName
                 ) else {
                     workplaceStoreLog.error(
                         "event=sync_state_backfill_skipped reason=invalid_repository_name workplace_id=\(workplace.id, privacy: .public) repository_id=\(repositoryID, privacy: .public)"

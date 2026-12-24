@@ -47,7 +47,7 @@ struct WorkplaceRuntimeService {
         try ensureManagedWorkplace(workplace)
         let localPath = try WorkplaceStore.repositoryPath(
             workplacePath: workplace.path,
-            repositoryName: repository.repoName
+            repositoryName: repository.effectiveDirectoryName
         )
 
         // 与 push/切分支/拉取共用 per-path 锁,从删目录到 clone 完成整段互斥:

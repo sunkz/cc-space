@@ -593,6 +593,12 @@ struct RepositorySettingsSection: View {
                         Text(repository.repoName)
                             .font(.body.weight(.medium))
 
+                        if let directoryName = repository.directoryName, directoryName != repository.repoName {
+                            Text("目录 \(directoryName)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
                         if let defaultBranch = repository.defaultBranch {
                             RepositoryBranchPill(title: defaultBranch, isDefault: true, showsIcon: false)
                                 .ccspaceQuickHelp("默认分支")

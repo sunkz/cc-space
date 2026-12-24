@@ -170,7 +170,7 @@ struct WorkplaceDetailView: View {
         lookup: [UUID: RepositoryConfig]
     ) -> String {
         if let config = lookup[state.repositoryID] {
-            return config.repoName
+            return config.effectiveDirectoryName
         }
         return URL(fileURLWithPath: state.localPath).lastPathComponent
     }

@@ -17,18 +17,52 @@ final class RepositoryStoreTests: XCTestCase {
         }
     }
 
-    func test_addRepositoryRejectsDuplicateRepoNameFromDifferentURL() async throws {
+    func test_addRepositoryAllowsSameRepoNameFromDifferentPathPrefix() throws {
         let root = makeTestRootURL()
         let store = RepositoryStore(fileStore: JSONFileStore(rootDirectory: root))
 
-        try store.addRepository(gitURL: "git@github.com:team-a/api.git")
+        let backend = try store.addRepository(
+            gitURL: "git@git.yingzhongtong.com:cardloan/backend/loan.win.oa.com.git"
+        )
+        let frontend = try store.addRepository(
+            gitURL: "git@git.yingzhongtong.com:cardloan/frontend/loan.win.oa.com.git"
+        )
 
-        do {
-            try store.addRepository(gitURL: "https://github.com/team-b/api.git")
-            XCTFail("Expected duplicate repo name error")
-        } catch {
-            XCTAssertEqual(error.localizedDescription, "仓库名称已存在")
+        XCTAssertEqual(store.repositories.count, 2)
+        XCTAssertEqual(backend.repoName, "loan.win.oa.com")
+        XCTAssertNil(backend.directoryName)
+        XCTAssertEqual(frontend.repoName, "loan.win.oa.com")
+        XCTAssertEqual(frontend.directoryName, "frontend-loan.win.oa.com")
+        XCTAssertEqual(backend.effectiveDirectoryName, "loan.win.oa.com")
+        XCTAssertEqual(frontend.effectiveDirectoryName, "frontend-loan.win.oa.com")
+
+        // 启动去重不得把"同名不同远端"硬删掉。
+        let dedup = RepositoryStore.deduplicationResult(for: store.repositories)
+        XCTAssertFalse(dedup.changed)
+        XCTAssertEqual(dedup.repositories.count, 2)
+        XCTAssertTrue(dedup.idRemapping.isEmpty)
+
+        // 重载后目录名仍在,本地路径派生不会撞到一起。
+        let reloaded = RepositoryStore(fileStore: JSONFileStore(rootDirectory: root))
+        XCTAssertEqual(Set(reloaded.repositories.map(\.effectiveDirectoryName)),
+                       ["loan.win.oa.com", "frontend-loan.win.oa.com"])
+        let path = try WorkplaceStore.repositoryPath(
+            workplacePath: "/tmp/ws",
+            repositoryName: frontend.effectiveDirectoryName
+        )
+        XCTAssertEqual(path, "/tmp/ws/frontend-loan.win.oa.com")
+    }
+
+    func test_uniqueDirectoryNameFallsBackToParentPrefixAndNumericSuffix() {
+        let url = "git@github.com:org/team-a/api.git"
+        func derived(_ existing: Set<String>) -> String {
+            RepositoryStore.uniqueDirectoryName(for: url, baseName: "api", existingDirectoryNames: existing)
         }
+        XCTAssertEqual(derived(["api"]), "team-a-api", "就近父级优先")
+        XCTAssertEqual(derived(["api", "team-a-api"]), "org-api", "继续往上取父级")
+        XCTAssertEqual(derived(["api", "team-a-api", "org-api"]), "api-2", "父级用尽再数字后缀")
+        // 大小写不敏感卷:已有 Api 与 api 视为同一个目录。
+        XCTAssertEqual(derived(["API"]), "team-a-api")
     }
 
     func test_addRepositoryRejectsInvalidRepoNameForLocalPath() {
@@ -240,15 +274,20 @@ final class RepositoryStoreTests: XCTestCase {
 
         let result = try store.importBackup(from: backupURL)
 
-        XCTAssertEqual(result.importedCount, 2)
-        XCTAssertEqual(result.skippedCount, 2)
+        XCTAssertEqual(result.importedCount, 3)
+        XCTAssertEqual(result.skippedCount, 1, "仅同 URL 的 api 跳过;同名不同前缀按目录名区分导入")
         XCTAssertEqual(
             Set(store.repositories.map(\.gitURL)),
             Set([
                 "git@github.com:org/api.git",
                 "git@github.com:org/web.git",
                 "git@github.com:org/ios.git",
+                "git@github.com:team-b/web.git",
             ])
+        )
+        XCTAssertEqual(
+            store.repositories.first { $0.gitURL == "git@github.com:team-b/web.git" }?.directoryName,
+            "team-b-web"
         )
     }
 
@@ -424,6 +463,31 @@ final class RepositoryStoreTests: XCTestCase {
 
         XCTAssertEqual(result.importedCount, 1)
         XCTAssertEqual(store.repositories.first?.mrTargetBranches, ["develop", "staging"])
+    }
+
+    func test_importBackupKeepsSameRepoNameWithDifferentPrefixes() throws {
+        let root = makeTestRootURL()
+        let store = RepositoryStore(fileStore: JSONFileStore(rootDirectory: root))
+        let backupURL = root.appendingPathComponent("repositories-backup.json")
+        let v2JSON = """
+        {
+            "version": 2,
+            "exportedAt": "2024-01-01T00:00:00Z",
+            "repositories": [
+                { "gitURL": "git@git.yingzhongtong.com:cardloan/backend/loan.win.oa.com.git" },
+                { "gitURL": "git@git.yingzhongtong.com:cardloan/frontend/loan.win.oa.com.git" }
+            ]
+        }
+        """
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(v2JSON.utf8).write(to: backupURL, options: .atomic)
+
+        let result = try store.importBackup(from: backupURL)
+
+        XCTAssertEqual(result.importedCount, 2)
+        XCTAssertEqual(result.skippedCount, 0)
+        XCTAssertEqual(Set(store.repositories.map(\.effectiveDirectoryName)),
+                       ["loan.win.oa.com", "frontend-loan.win.oa.com"])
     }
 
     func test_importBackupMergesMRTargetBranchesForExistingRepositories() throws {

@@ -69,7 +69,6 @@ struct RepositoryDeduplicationResult: Sendable {
 
 enum RepositoryStoreError: LocalizedError, Equatable {
     case duplicateURL
-    case duplicateRepoName
     case invalidRepoName
     case notFound
     case invalidBackupFormat
@@ -81,8 +80,6 @@ enum RepositoryStoreError: LocalizedError, Equatable {
         switch self {
         case .duplicateURL:
             return "仓库地址已存在"
-        case .duplicateRepoName:
-            return "仓库名称已存在"
         case .invalidRepoName:
             return "仓库名称不能包含路径分隔符，且不能为 . 或 .."
         case .notFound:
@@ -204,15 +201,18 @@ final class RepositoryStore: ObservableObject {
         }
 
         let repoName = try validatedRepositoryName(from: normalizedGitURL)
-        guard repositories.contains(where: { $0.repoName == repoName }) == false else {
-            throw RepositoryStoreError.duplicateRepoName
-        }
+        let directoryName = Self.uniqueDirectoryName(
+            for: normalizedGitURL,
+            baseName: repoName,
+            existingDirectoryNames: Set(repositories.map(\.effectiveDirectoryName))
+        )
 
         let now = Date()
         let repository = RepositoryConfig(
             id: UUID(),
             gitURL: normalizedGitURL,
             repoName: repoName,
+            directoryName: directoryName == repoName ? nil : directoryName,
             createdAt: now,
             updatedAt: now
         )
@@ -221,6 +221,39 @@ final class RepositoryStore: ObservableObject {
         updatedRepositories.append(repository)
         try persistRepositories(updatedRepositories)
         return repository
+    }
+
+    /// 派生全局唯一的本地目录名:先取裸仓库名,撞名则按路径父级由近及远加前缀(如 `frontend-loan.win.oa.com`),
+    /// 仍撞则用数字后缀。统一小写比较,贴合默认大小写不敏感的 APFS 卷。
+    nonisolated static func uniqueDirectoryName(
+        for gitURL: String,
+        baseName: String,
+        existingDirectoryNames: Set<String>
+    ) -> String {
+        let taken = Set(existingDirectoryNames.map { $0.lowercased() })
+        func isAvailable(_ candidate: String) -> Bool {
+            (try? LocalPathSafety.validateComponent(candidate, fieldName: "仓库名称")) != nil
+                && taken.contains(candidate.lowercased()) == false
+        }
+        if isAvailable(baseName) { return baseName }
+
+        let prefixes = GitURLParser.repositoryPathSegments(from: gitURL)
+            .dropLast()
+            .reversed()
+            .compactMap { try? LocalPathSafety.validateComponent($0, fieldName: "仓库名称") }
+        for prefix in prefixes {
+            let candidate = "\(prefix)-\(baseName)"
+            if isAvailable(candidate) { return candidate }
+        }
+        for suffix in 2...1_000 {
+            let numbered = "\(baseName)-\(suffix)"
+            if isAvailable(numbered) { return numbered }
+            if let prefix = prefixes.first {
+                let prefixed = "\(prefix)-\(baseName)-\(suffix)"
+                if isAvailable(prefixed) { return prefixed }
+            }
+        }
+        return "\(baseName)-\(UUID().uuidString.prefix(8))"
     }
 
     /// internal:磁盘发现导入(`commitImportedRepositories`)要用同一套 URL 归一化口径判断远端是否已在池里,
@@ -329,27 +362,28 @@ final class RepositoryStore: ObservableObject {
         }
 
         // 同 URL(归一化相等)= 同一远端被登记两次:字段并入保留项,引用记入 idRemapping 换挂过去。
-        // 同名不同 URL 是不同远端:只留优先级高的一条,不得进 idRemapping(否则工作区静默 pull/push 未配置的远端)。
+        // 同目录名不同 URL 是不同远端:只留优先级高的一条,不得进 idRemapping(否则工作区静默 pull/push 未配置的远端)。
         var keptRepositories: [RepositoryConfig] = []
         var keptIndexByURL: [String: Int] = [:]
-        var keptIndexByName: [String: Int] = [:]
+        var keptIndexByDirectoryName: [String: Int] = [:]
         var idRemapping: [UUID: UUID] = [:]
-        // "同名不同 URL"被丢弃项的 id 按归一化 URL 暂存:后面若出现**同 URL** 的存活配置,
+        // "同目录名不同 URL"被丢弃项的 id 按归一化 URL 暂存:后面若出现**同 URL** 的存活配置,
         // 引用就该挂到它身上(仍是同一远端),而不是被兜底摘除。
         var pendingSameURLRemaps: [String: [UUID]] = [:]
 
         for repository in prioritySorted {
             let normalizedURL = normalizedGitURLForComparison(repository.gitURL)
+            let directoryKey = repository.effectiveDirectoryName.lowercased()
             if let index = keptIndexByURL[normalizedURL] {
                 let merged = mergingDuplicate(kept: keptRepositories[index], dropped: repository)
                 keptRepositories[index] = merged
                 idRemapping[repository.id] = merged.id
                 continue
             }
-            if let index = keptIndexByName[repository.repoName] {
+            if let index = keptIndexByDirectoryName[directoryKey] {
                 pendingSameURLRemaps[normalizedURL, default: []].append(repository.id)
                 repositoryStoreLog.error(
-                    "event=dedup_rejected_cross_url_name_conflict repo_name=\(repository.repoName, privacy: .public) dropped_url=\(repository.gitURL, privacy: .public) kept_url=\(keptRepositories[index].gitURL, privacy: .public) reason=同名不同远端,重映射会把工作区指向未配置过的远端,改为摘除引用"
+                    "event=dedup_rejected_cross_url_name_conflict directory_name=\(repository.effectiveDirectoryName, privacy: .public) dropped_url=\(repository.gitURL, privacy: .public) kept_url=\(keptRepositories[index].gitURL, privacy: .public) reason=同目录名不同远端,重映射会把工作区指向未配置过的远端,改为摘除引用"
                 )
                 continue
             }
@@ -360,7 +394,7 @@ final class RepositoryStore: ObservableObject {
                 }
             }
             keptIndexByURL[normalizedURL] = keptRepositories.count
-            keptIndexByName[repository.repoName] = keptRepositories.count
+            keptIndexByDirectoryName[directoryKey] = keptRepositories.count
             keptRepositories.append(repository)
         }
 
@@ -666,7 +700,7 @@ final class RepositoryStore: ObservableObject {
     }
 
     func importBackup(entries cleanedEntries: [RepositoryBackupEntry]) throws -> RepositoryImportResult {
-        var existingNames = Set(repositories.map(\.repoName))
+        var existingDirectoryNames = Set(repositories.map { $0.effectiveDirectoryName.lowercased() })
         var updatedRepositories = repositories
         // 归一化 URL → 下标:原写法每条 entry 都拿全池做一次 firstIndex 比较
         // (且每次比较各做两遍归一化),条目多时是 O(条目×池)。首见优先,与 firstIndex 同语义。
@@ -722,10 +756,11 @@ final class RepositoryStore: ObservableObject {
                 continue
             }
 
-            if existingNames.contains(repoName) {
-                skippedCount += 1
-                continue
-            }
+            let directoryName = Self.uniqueDirectoryName(
+                for: gitURL,
+                baseName: repoName,
+                existingDirectoryNames: existingDirectoryNames
+            )
 
             let now = Date()
             updatedRepositories.append(
@@ -733,13 +768,14 @@ final class RepositoryStore: ObservableObject {
                     id: UUID(),
                     gitURL: gitURL,
                     repoName: repoName,
+                    directoryName: directoryName == repoName ? nil : directoryName,
                     defaultBranch: entry.defaultBranch,
                     mrTargetBranches: entry.mrTargetBranches,
                     createdAt: now,
                     updatedAt: now
                 )
             )
-            existingNames.insert(repoName)
+            existingDirectoryNames.insert(directoryName.lowercased())
             existingIndexByGitURL[matchKey] = updatedRepositories.count - 1
             importedCount += 1
         }

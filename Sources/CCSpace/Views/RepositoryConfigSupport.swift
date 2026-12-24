@@ -42,6 +42,7 @@ struct RepositorySearchPresentationState {
     /// 表现为"刚加的仓库莫名看不见"。
     static func matches(_ repository: RepositoryConfig, keyword: String) -> Bool {
         repository.repoName.localizedCaseInsensitiveContains(keyword)
+            || repository.directoryName?.localizedCaseInsensitiveContains(keyword) == true
             || repository.gitURL.localizedCaseInsensitiveContains(keyword)
     }
 
@@ -278,15 +279,24 @@ struct RepositoryAddFieldHint: Equatable {
 
         style = .neutral
         duplicateRepositoryID = nil
-        text = Self.previewText(for: trimmed)
+        text = Self.previewText(for: normalizedGitURL, repositories: repositories)
     }
 
     /// 本地路径没有 Web 主页,来源写「本地目录」;名称解析不出来时整行留空(只是兜底,不编造文案)。
-    private static func previewText(for gitURL: String) -> String {
+    /// 撞名时把将要派生的目录名一并说清,免得用户添加后才发现本地目录带了前缀。
+    private static func previewText(for gitURL: String, repositories: [RepositoryConfig]) -> String {
         guard let repositoryName = try? GitURLParser.repositoryName(from: gitURL) else {
             return ""
         }
         let source = (try? GitURLParser.repositoryWebURL(from: gitURL))?.host ?? "本地目录"
+        let directoryName = RepositoryStore.uniqueDirectoryName(
+            for: gitURL,
+            baseName: repositoryName,
+            existingDirectoryNames: Set(repositories.map(\.effectiveDirectoryName))
+        )
+        if directoryName != repositoryName {
+            return "将创建 \(repositoryName)（目录 \(directoryName)）· \(source)"
+        }
         return "将创建 \(repositoryName) · \(source)"
     }
 }

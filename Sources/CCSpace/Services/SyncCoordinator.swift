@@ -93,7 +93,7 @@ struct SyncCoordinator: Sendable {
             func addTask(for repository: RepositoryConfig) {
                 let repositoryID = repository.id
                 let repositoryURL = repository.gitURL
-                let repositoryName = repository.repoName
+                let repositoryName = repository.effectiveDirectoryName
 
                 group.addTask {
                     try Task.checkCancellation()

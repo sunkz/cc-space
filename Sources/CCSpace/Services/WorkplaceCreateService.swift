@@ -37,7 +37,7 @@ struct WorkplaceCreateService {
             cloneLockPaths.append(
                 try WorkplaceStore.repositoryPath(
                     workplacePath: candidatePath,
-                    repositoryName: repository.repoName
+                    repositoryName: repository.effectiveDirectoryName
                 )
             )
         }

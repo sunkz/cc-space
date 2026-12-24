@@ -242,6 +242,16 @@ final class RepositoryConfigPresentationStateTests: XCTestCase {
         XCTAssertEqual(hint("https://gitlab.example.com/team/web.git").text, "将创建 web · gitlab.example.com")
         // 本地路径没有 Web 主页,来源写「本地目录」,否则用户以为要联网。
         XCTAssertEqual(hint("/tmp/repos/blog.git").text, "将创建 blog · 本地目录")
+
+        let existing = makeRepository(name: "loan.win.oa.com",
+                                      url: "git@git.yingzhongtong.com:cardloan/backend/loan.win.oa.com.git")
+        let colliding = RepositoryAddFieldHint(
+            gitURL: "git@git.yingzhongtong.com:cardloan/frontend/loan.win.oa.com.git",
+            submitAttempted: false,
+            repositories: [existing]
+        )
+        XCTAssertEqual(colliding.text,
+                       "将创建 loan.win.oa.com（目录 frontend-loan.win.oa.com）· git.yingzhongtong.com")
     }
 
     /// 判重复必须与 Store 建档同一套归一化(去 `.git`/大小写、展开 `~/`),

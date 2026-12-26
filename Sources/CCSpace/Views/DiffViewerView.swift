@@ -212,18 +212,17 @@ struct DiffViewerView: View {
     }
 }
 
+/// 静态骨架块:不使用 `repeatForever` 动画,避免加载期间(以及异常卡在加载态时)
+/// 持续触发整窗合成重绘。
 private struct DiffSkeletonBlock: View {
     var width: CGFloat? = nil
     var height: CGFloat = 10
-    @State private var pulse = false
 
     var body: some View {
         RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(Color.primary.opacity(pulse ? 0.07 : 0.035))
+            .fill(Color.primary.opacity(0.05))
             .frame(width: width, height: height)
             .frame(maxWidth: width == nil ? .infinity : nil)
-            .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulse)
-            .onAppear { pulse = true }
     }
 }
 

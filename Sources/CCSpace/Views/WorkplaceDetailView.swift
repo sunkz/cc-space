@@ -170,7 +170,7 @@ struct WorkplaceDetailView: View {
         lookup: [UUID: RepositoryConfig]
     ) -> String {
         if let config = lookup[state.repositoryID] {
-            return config.repoName
+            return config.effectiveDirectoryName
         }
         return URL(fileURLWithPath: state.localPath).lastPathComponent
     }
@@ -210,18 +210,19 @@ struct WorkplaceDetailView: View {
     }
 
     var body: some View {
-        ScrollView {
+        // 每轮 body 求值只构建一次,沿渲染路径下发给每一行/toolbar。
+        // 排序含 localizedStandardCompare、presentationState 遍历全部 syncStates,同样不能现算多份。
+        let lookup = repositoryByID
+        let sortedStates = sortedWorkplaceSyncStates
+        let openActionItems = openActions
+        let preferredAction = preferredOpenAction
+        let state = presentationState
+        return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                // 每轮 body 求值只构建一次,沿渲染路径下发给每一行/toolbar。
-                // 排序含 localizedStandardCompare,同样不能进 ForEach 现算。
-                let lookup = repositoryByID
-                let sortedStates = sortedWorkplaceSyncStates
-                let openActionItems = openActions
-                let preferredAction = preferredOpenAction
                 repositorySection(
                     sortedStates: sortedStates,
                     lookup: lookup,
-                    detailState: presentationState,
+                    detailState: state,
                     openActionItems: openActionItems,
                     preferredAction: preferredAction
                 )
@@ -238,16 +239,17 @@ struct WorkplaceDetailView: View {
         .ccspaceScreenBackground()
         .navigationTitle(workplace.name)
         .toolbar {
-            // 只构建一次并沿渲染路径下发:9 个 toolbar 项各读 presentationState 会让每次 body 求值
-            // 重算 9 遍 WorkplaceActionState(遍历全部 syncStates + 建 Set + filter),是详情页最热路径。
-            let state = presentationState
             operationProgressToolbarItem(state)
             editToolbarItem(state)
             refreshToolbarItem(state)
             pullToolbarItem(state)
             pushToolbarItem(state)
             branchToolbarItems(state)
-            openActionToolbarItem(state)
+            openActionToolbarItem(
+                state,
+                openActions: openActionItems,
+                preferredOpenAction: preferredAction
+            )
             deleteToolbarItem(state)
         }
         .animation(.snappy(duration: 0.22), value: repositories.count)
@@ -493,7 +495,11 @@ struct WorkplaceDetailView: View {
         }
     }
 
-    private func openActionToolbarItem(_ state: WorkplaceDetailPresentationState) -> some ToolbarContent {
+    private func openActionToolbarItem(
+        _ state: WorkplaceDetailPresentationState,
+        openActions: [OpenActionItem],
+        preferredOpenAction: OpenActionItem
+    ) -> some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             Menu {
                 ForEach(openActions) { action in
@@ -551,7 +557,9 @@ struct WorkplaceDetailView: View {
         let localSyncStates = localDirectoryMirror.localDirectoryStates
         let attemptedKeys = localSyncStates.map { RepositoryBranchCacheKey(state: $0) }
         guard localSyncStates.isEmpty == false else {
-            branchSnapshots = [:]
+            if branchSnapshots.isEmpty == false {
+                branchSnapshots = [:]
+            }
             branchSnapshotCache.record([:], for: workplace.id)
             return true
         }
@@ -586,7 +594,11 @@ struct WorkplaceDetailView: View {
             fresh: snapshots,
             previous: branchSnapshots
         )
-        branchSnapshots = merged
+        // 30s 轮询里状态绝大多数时候没变:同值写回 @State 仍会整页重建(含 toolbar 玻璃容器),
+        // 比较后仅在内容变化时写回;缓存仍照常记账更新时间戳以维持复用窗口。
+        if merged != branchSnapshots {
+            branchSnapshots = merged
+        }
         branchSnapshotCache.record(merged, for: workplace.id)
         return true
     }

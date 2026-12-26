@@ -70,6 +70,7 @@ private struct CCSpaceQuickHelpModifier: ViewModifier {
     let hint: String?
 
     @Environment(\.ccspaceQuickHelpEnabled) private var isEnabled
+    @State private var isHovering = false
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -77,12 +78,19 @@ private struct CCSpaceQuickHelpModifier: ViewModifier {
     }
 
     /// 关掉时只撤掉桥接视图,无障碍属性照常挂:截图场景不要气泡,但 AX 语义不能跟着丢。
+    /// 桥接 NSView 只在悬停时挂载:详情页/设置页每行有多个挂点,常驻会往窗口里塞成百上千个
+    /// NSView + NSTrackingArea(macOS 26 下放大为明显的滚动/渲染卡顿),离开即拆。
     @ViewBuilder
     private func bridge(_ content: Content) -> some View {
         if isEnabled {
             content
+                .onHover { hovering in
+                    isHovering = hovering
+                }
                 .overlay {
-                    CCSpaceQuickHelpBridge(text: text)
+                    if isHovering {
+                        CCSpaceQuickHelpBridge(text: text)
+                    }
                 }
         } else {
             content
@@ -198,15 +206,10 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
     private var pendingShowTask: Task<Void, Never>?
     private var popoverEventMonitor: Any?
     private var notificationObservers: [NSObjectProtocol] = []
-    private weak var observedWindow: NSWindow?
     private var text: String = ""
-
-    private lazy var popover: NSPopover = {
-        let popover = NSPopover()
-        popover.behavior = .applicationDefined
-        popover.animates = false
-        return popover
-    }()
+    /// 按需创建,不再用 lazy var:`update(text:)` 每次渲染都会访问,之前会为每个提示挂点
+    /// 提前实例化一个 NSPopover(详情页/设置页可达数百个,NSPopover 仅悬停时才需要)。
+    private var popover: NSPopover?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -223,6 +226,8 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
         let trackingArea = NSTrackingArea(rect: .zero, options: options, owner: self, userInfo: nil)
         addTrackingArea(trackingArea)
         self.trackingArea = trackingArea
+        // 桥接视图在指针已经悬停时才挂载:此时不会补发 mouseEntered,主动按当前指针位置排一次展示。
+        scheduleShowIfPointerInside()
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -241,17 +246,18 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        updateNotificationObservers()
         if window == nil {
             closePopover()
             removeNotificationObservers()
+        } else {
+            scheduleShowIfPointerInside()
         }
     }
 
     func update(text: String) {
         self.text = text
-        if popover.isShown {
-            refreshPopoverContent()
+        if let popover, popover.isShown {
+            refreshPopoverContent(popover)
         }
     }
 
@@ -260,9 +266,13 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
         pendingShowTask?.cancel()
         pendingShowTask = nil
         removePopoverEventMonitor()
+        removeNotificationObservers()
 
-        if popover.isShown {
-            popover.performClose(nil)
+        if let popover {
+            if popover.isShown {
+                popover.performClose(nil)
+            }
+            self.popover = nil
         }
     }
 
@@ -274,13 +284,10 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
         removeNotificationObservers()
     }
 
-    private func updateNotificationObservers() {
-        guard observedWindow !== window else { return }
-
-        removeNotificationObservers()
-        observedWindow = window
-
-        guard let window else { return }
+    /// 观察者只在气泡展示期间注册:此前每个提示挂点常驻 3 个通知观察者,
+    /// 窗口失焦/App 失活时会一次性向成百上千个视图派发并各起一个 Task,造成主线程尖刺。
+    private func installNotificationObservers() {
+        guard notificationObservers.isEmpty, let window else { return }
 
         let center = NotificationCenter.default
         notificationObservers = [
@@ -320,7 +327,14 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
             center.removeObserver(observer)
         }
         notificationObservers.removeAll()
-        observedWindow = nil
+    }
+
+    private func scheduleShowIfPointerInside() {
+        guard window != nil,
+              popover == nil,
+              pendingShowTask == nil,
+              isPointerInsideTrackedBounds() else { return }
+        schedulePopoverShow()
     }
 
     private func schedulePopoverShow() {
@@ -342,16 +356,29 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
         // 避免两个 NSPopover 窗口同时在场、位置接近时叠在一起。
         CCSpaceQuickHelpCoordinator.shared.claimActive(self)
 
-        refreshPopoverContent()
+        let popover = ensurePopover()
+        refreshPopoverContent(popover)
 
         if popover.isShown == false {
             popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)
         }
+        installNotificationObservers()
         configurePopoverWindow()
         installPopoverEventMonitor()
     }
 
-    private func refreshPopoverContent() {
+    private func ensurePopover() -> NSPopover {
+        if let popover {
+            return popover
+        }
+        let created = NSPopover()
+        created.behavior = .applicationDefined
+        created.animates = false
+        popover = created
+        return created
+    }
+
+    private func refreshPopoverContent(_ popover: NSPopover) {
         let metrics = CCSpaceQuickHelpLayoutMetrics(text: text)
         let controller = NSHostingController(
             rootView: CCSpaceQuickHelpBubble(
@@ -371,7 +398,7 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
     }
 
     private func configurePopoverWindow() {
-        popover.contentViewController?.view.window?.ignoresMouseEvents = true
+        popover?.contentViewController?.view.window?.ignoresMouseEvents = true
     }
 
     private func installPopoverEventMonitor() {
@@ -402,7 +429,7 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
     }
 
     private func handleTrackedPointerEvent() {
-        guard popover.isShown else {
+        guard let popover, popover.isShown else {
             removePopoverEventMonitor()
             return
         }
@@ -414,7 +441,7 @@ private final class CCSpaceQuickHelpTrackingView: NSView {
     }
 
     private func isPointerInsideTrackedBounds() -> Bool {
-        guard let window else { return false }
+        guard let window, bounds.width > 0, bounds.height > 0 else { return false }
         let pointerLocation = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         return CCSpaceQuickHelpPointerBounds(bounds: bounds).contains(pointerLocation)
     }

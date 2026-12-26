@@ -406,7 +406,7 @@ struct RootSplitView: View {
                     actionName: "重新克隆仓库",
                     successFeedback: {
                         WorkplaceDetailFeedbackFactory.retryClone(
-                            repositoryName: repository.repoName,
+                            repositoryName: repository.effectiveDirectoryName,
                             syncState: syncState(
                                 workplaceID: workplace.id,
                                 repositoryID: repository.id
@@ -452,7 +452,7 @@ struct RootSplitView: View {
                     successFeedback: { result in
                         let outcome = result.branchSummaries.first?.outcome
                         return WorkplaceDetailFeedbackFactory.syncRepository(
-                            repositoryName: repository.repoName,
+                            repositoryName: repository.effectiveDirectoryName,
                             result: result,
                             syncState: syncState(
                                 workplaceID: workplace.id,
@@ -638,7 +638,7 @@ struct RootSplitView: View {
             onCreateMergeRequest: { state, repository, targetBranch in
                 RootSplitWorkplaceActions.runCreateMergeRequest(
                     coordinator: detailActionCoordinator,
-                    repositoryName: repository.repoName,
+                    repositoryName: repository.effectiveDirectoryName,
                     pushRepository: {
                         let current = latestWorkplace(for: workplace.id) ?? workplace
                         _ = try await workplaceRuntimeService.pushRepository(
@@ -662,7 +662,7 @@ struct RootSplitView: View {
             onCreateMergeRequestForBranch: { state, repository, targetBranch in
                 RootSplitWorkplaceActions.runCreateMergeRequestForBranch(
                     coordinator: detailActionCoordinator,
-                    repositoryName: repository.repoName,
+                    repositoryName: repository.effectiveDirectoryName,
                     resolveMergeRequestURL: {
                         try await MergeRequestService.createURL(
                             repository: repository,

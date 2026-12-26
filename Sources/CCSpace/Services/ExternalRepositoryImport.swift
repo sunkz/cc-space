@@ -28,7 +28,7 @@ struct ExternalRepositoryImportSkip: Sendable, Equatable {
         case repositoryAlreadyInWorkplace
         case invalidFolderName
         case emptyGitURL
-        case repoNameConflict
+        case directoryNameConflict
     }
 
     let reason: Reason
@@ -171,9 +171,12 @@ enum ExternalRepositoryImport {
                 }
                 repositoryID = matched.id
             } else {
-                guard updatedRepositories.contains(where: { $0.repoName == item.folderName }) == false else {
-                    // 仓库名在全局池里唯一,同名不同源只能由用户先去重。
-                    skips.append(ExternalRepositoryImportSkip(reason: .repoNameConflict, path: item.path))
+                let folderKey = item.folderName.lowercased()
+                guard updatedRepositories.contains(where: {
+                    $0.effectiveDirectoryName.lowercased() == folderKey
+                }) == false else {
+                    // 本地目录名必须全局唯一,撞上其它仓库的目录需由用户先处理。
+                    skips.append(ExternalRepositoryImportSkip(reason: .directoryNameConflict, path: item.path))
                     continue
                 }
                 let repository = RepositoryConfig(

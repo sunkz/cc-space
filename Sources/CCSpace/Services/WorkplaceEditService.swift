@@ -79,7 +79,7 @@ struct WorkplaceEditService {
         // 循环构建字典:重复 id 时后者覆盖前者,不用会 trap 的 Dictionary(uniqueKeysWithValues:)。
         var repositoryNamesByID = Dictionary<UUID, String>(minimumCapacity: repositoryStore.repositories.count)
         for repository in repositoryStore.repositories {
-            repositoryNamesByID[repository.id] = repository.repoName
+            repositoryNamesByID[repository.id] = repository.effectiveDirectoryName
         }
         let oldPath = originalWorkplace.path
         let parentPath = (oldPath as NSString).deletingLastPathComponent
@@ -283,7 +283,7 @@ struct WorkplaceEditService {
                         expectedClonePaths.append(
                             try WorkplaceStore.repositoryPath(
                                 workplacePath: newPath,
-                                repositoryName: repository.repoName
+                                repositoryName: repository.effectiveDirectoryName
                             )
                         )
                     }

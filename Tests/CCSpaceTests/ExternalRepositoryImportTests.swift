@@ -234,7 +234,7 @@ final class ExternalRepositoryImportTests: XCTestCase {
         )
 
         XCTAssertFalse(result.changed)
-        XCTAssertEqual(result.skips.map(\.reason), [.repoNameConflict])
+        XCTAssertEqual(result.skips.map(\.reason), [.directoryNameConflict])
     }
 
     func test_importPlanSkipsMissingWorkplaceEmptyURLAndDuplicatePath() {

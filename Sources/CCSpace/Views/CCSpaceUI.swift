@@ -200,19 +200,12 @@ private struct CCSpaceIconActionButtonModifier: ViewModifier {
     }
 }
 
+/// 状态未就绪时的静态占位。刻意不用 `repeatForever` 呼吸动画:macOS 26 的玻璃合成下
+/// 常驻动画会让整窗持续重绘;分支行在快照缺失/首次加载期间可同时挂数十个,白白吃 CPU/GPU。
 struct CCSpaceShimmerPill: View {
-    @State private var shimmerPhase = false
-
     var body: some View {
         Capsule()
-            .fill(Color.primary.opacity(shimmerPhase ? 0.06 : 0.03))
+            .fill(Color.primary.opacity(0.045))
             .frame(width: 48, height: 18)
-            .animation(
-                .easeInOut(duration: 1.0).repeatForever(autoreverses: true),
-                value: shimmerPhase
-            )
-            .onAppear {
-                shimmerPhase = true
-            }
     }
 }

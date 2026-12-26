@@ -630,34 +630,34 @@ struct GitBranchStatusSnapshot: Equatable {
         var hasUncommittedChanges = false
         var unmergedPaths: [String] = []
 
-        for rawLine in output.components(separatedBy: .newlines) {
-            // 路径可合法含首尾空格:`u` 行必须用未 trim 的原始行解析,其余行沿用去空白语义。
+        // 按换行切 Substring 而非 components(separatedBy: .newlines) 生成整份 [String]:
+        // 大仓库的未跟踪/改动输出可达数万行,逐行 trim 再丢弃是轮询扫描里最贵的纯 CPU 部分。
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            // 路径可合法含首尾空格:`u` 行必须用未 trim 的原始行解析,其余行按原始前缀分流。
             if rawLine.hasPrefix("u ") {
                 hasUncommittedChanges = true
-                if let path = unmergedPath(fromLine: rawLine) {
+                if let path = unmergedPath(fromLine: String(rawLine)) {
                     unmergedPaths.append(path)
                 }
                 continue
             }
 
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.isEmpty == false else { continue }
-
-            if line.hasPrefix("# branch.head ") {
-                let value = String(line.dropFirst("# branch.head ".count))
-                if value != "(detached)" {
+            if rawLine.hasPrefix("# branch.head ") {
+                let value = String(rawLine.dropFirst("# branch.head ".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if value != "(detached)", value.isEmpty == false {
                     currentBranch = value
                 }
                 continue
             }
 
-            if line.hasPrefix("# branch.upstream ") {
+            if rawLine.hasPrefix("# branch.upstream ") {
                 hasRemoteTrackingBranch = true
                 continue
             }
 
-            if line.hasPrefix("# branch.ab ") {
-                let components = line
+            if rawLine.hasPrefix("# branch.ab ") {
+                let components = rawLine
                     .dropFirst("# branch.ab ".count)
                     .split(separator: " ")
                 for component in components {
@@ -670,7 +670,7 @@ struct GitBranchStatusSnapshot: Equatable {
                 continue
             }
 
-            if line.hasPrefix("#") == false {
+            if rawLine.hasPrefix("#") == false {
                 hasUncommittedChanges = true
             }
         }
@@ -1600,13 +1600,13 @@ struct GitService: GitServicing {
         }
 
         let branchList = branchesOutput
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { $0.isEmpty == false && $0 != "HEAD" }
 
-        let sortedBranches = Array(Set(branchList)).sorted {
-            $0.localizedStandardCompare($1) == .orderedAscending
-        }
+        // 去重即可:本地化排序已在 WorkplaceBranchLoader 归一阶段于后台统一做一次,
+        // 此处再 sorted 一次等于每仓每轮多付一遍 localizedStandardCompare。
+        let deduplicatedBranches = Array(Set(branchList))
 
         // 只有存在冲突文件时才多跑一次 rev-parse 探测进行中的操作,
         // 避免每次 5 秒刷新都为干净仓库增加一个 git 子进程。
@@ -1616,7 +1616,7 @@ struct GitService: GitServicing {
 
         return BranchSnapshotInfo(
             currentBranch: status.currentBranch,
-            branches: sortedBranches,
+            branches: deduplicatedBranches,
             status: status
         )
     }

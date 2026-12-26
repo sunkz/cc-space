@@ -24,7 +24,9 @@ struct RepositoryBranchSnapshot: Equatable {
 }
 
 enum WorkplaceBranchLoader {
-    static let maxConcurrentSnapshotLoads = 8
+    /// 每仓快照同时起 status + for-each-ref 两个 git 进程;并发上限压到 4(最多 8 进程),
+    /// 避免 21 仓轮询扫描时瞬时数十进程占满 CPU/磁盘导致前台交互掉帧。
+    static let maxConcurrentSnapshotLoads = 4
 
     static func loadBranchSnapshots(
         for syncStates: [RepositorySyncState],

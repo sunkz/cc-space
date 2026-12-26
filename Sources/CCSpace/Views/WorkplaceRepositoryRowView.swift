@@ -696,6 +696,13 @@ struct WorkplaceRepositoryRowView: View {
             )
         }
         Divider()
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(displayName, forType: .string)
+        } label: {
+            Label("复制目录名称", systemImage: "doc.on.clipboard")
+        }
+        Divider()
         if let retryRepository, state.status == .failed {
             Button {
                 onRetry(retryRepository)

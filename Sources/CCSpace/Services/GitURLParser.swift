@@ -58,6 +58,15 @@ enum GitURLParser {
         return try repositoryNameFromLegacyTail(gitURL)
     }
 
+    /// 远端路径从父级到仓库名的各段,用于同名仓库派生带前缀的本地目录名;解析不出时退化为单段仓库名。
+    static func repositoryPathSegments(from gitURL: String) -> [String] {
+        if let location = try? repositoryWebLocation(from: gitURL) {
+            let segments = location.repositoryPath.split(separator: "/").map(String.init)
+            if segments.isEmpty == false { return segments }
+        }
+        return (try? repositoryNameFromLegacyTail(gitURL)).map { [$0] } ?? []
+    }
+
     /// 仓库 Web 主页链接;与 MR 链接同一解析口径:支持 http(s)/ssh/git 与 scp 风格,`.git` 后缀剥离。
     static func repositoryWebURL(from remoteURL: String) throws -> URL {
         let location = try repositoryWebLocation(from: remoteURL)

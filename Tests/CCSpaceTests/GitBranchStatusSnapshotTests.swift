@@ -73,6 +73,18 @@ final class GitBranchStatusSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.behindCount, 34)
     }
 
+    func test_parsePorcelainV2HandlesCRLFLineEndings() {
+        let output = "# branch.head main\r\n# branch.upstream origin/main\r\n# branch.ab +1 -2\r\n? README.md\r\n"
+
+        let snapshot = GitBranchStatusSnapshot.parsePorcelainV2(output)
+
+        XCTAssertEqual(snapshot.currentBranch, "main")
+        XCTAssertTrue(snapshot.hasRemoteTrackingBranch)
+        XCTAssertTrue(snapshot.hasUncommittedChanges)
+        XCTAssertEqual(snapshot.aheadCount, 1)
+        XCTAssertEqual(snapshot.behindCount, 2)
+    }
+
     func test_hasUnpushedCommitsAndIsBehindRemoteDeriveFromCounts() {
         let snapshot = GitBranchStatusSnapshot(
             currentBranch: "main",

@@ -15,7 +15,9 @@ enum ConcurrencyUtilities {
         guard inputs.isEmpty == false else { return [] }
 
         return await withTaskGroup(of: (Int, Output).self, returning: [Output].self) { group in
-            let initialTaskCount = min(maxConcurrentTasks, inputs.count)
+            // 至少起 1 个任务:调用方若传入 0/负值,裸 `0..<initialTaskCount` 会 precondition 崩溃,
+            // 而 `max(1, …)` 在对空输入已提前返回的前提下不会多起任务。
+            let initialTaskCount = max(1, min(maxConcurrentTasks, inputs.count))
             var nextInputIndex = 0
             var results = Array<Output?>(repeating: nil, count: inputs.count)
 
@@ -110,6 +112,25 @@ actor RepositoryOperationLock {
         if Task.isCancelled {
             release(path: path)
             throw CancellationError()
+        }
+    }
+
+    /// 获取锁但**忽略任务取消**:专供失败/取消后的回滚路径使用。
+    /// 普通 `acquire` 首行就 `Task.checkCancellation()`,在已取消的任务里会让整段回滚退化成无锁执行,
+    /// 与并发的 pull/push 竞态写坏工作树。回滚必须拿到锁才能动目录,因此这里不响应取消。
+    func acquireIgnoringCancellation(path: String) async {
+        let key = LocalPathSafety.canonicalLockKey(for: path)
+        if activeKeys.contains(key) == false,
+           waiters.contains(where: { $0.key == key }) == false {
+            activeKeys.insert(key)
+            recordKey(rawPath: path, key: key)
+            return
+        }
+
+        let waiterID = UUID()
+        recordKey(rawPath: path, key: key)
+        try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            waiters.append(Waiter(key: key, rawPath: path, id: waiterID, continuation: continuation))
         }
     }
 

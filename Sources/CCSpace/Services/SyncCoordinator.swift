@@ -220,6 +220,17 @@ struct SyncCoordinator: Sendable {
             from: syncStates,
             gitService: gitService
         )
+        // 准备阶段被取消时直接中止:此时 branchStatus 因取消返回 nil,若继续会把正常取消
+        // 判成"无法读取 Git 状态"并作为 .failed 永久落库(取消恢复通道只覆盖 pullable)。
+        if Task.isCancelled {
+            return RepositoryPullResult(
+                successCount: 0,
+                failedCount: 0,
+                skippedCount: syncStates.count,
+                failedNames: [],
+                branchSummaries: []
+            )
+        }
 
         // 预标与本轮拉取都要避开"行上已挂着其它在途操作瞬态"的仓库:无条件写 .pulling 会盖掉别家的 .switching,
         // 而本批结果回写又把它的瞬态归成终态,它自己收口时认不出"我标的那一瞬",行最后停在谁都不负责的状态上。
@@ -385,10 +396,13 @@ struct SyncCoordinator: Sendable {
         let decisions = await ConcurrencyUtilities.runLimitedTasks(
             candidates,
             maxConcurrentTasks: Self.maxConcurrentPullTasks
-        ) { state in
+        ) { state -> PullPreparationDecision in
             // branchStatus 探测在锁外执行,与后续加锁的 pull 之间存在 TOCTOU 窗口(上游配置恰好变化时探测结果过期)。
             // 可接受的取舍:探测只读且瞬时,全程持锁会让每个仓库的检查串行排队,锁竞争代价远高于偶发的过期判断。
+            if Task.isCancelled { return .skipped }
             guard let branchStatus = await gitService.branchStatus(in: state.localPath) else {
+                // 取消导致的 nil 不是"读不到状态",不能落成失败。
+                if Task.isCancelled { return .skipped }
                 return PullPreparationDecision.failed(
                     failedPullInspectionState(
                         state,
@@ -396,6 +410,7 @@ struct SyncCoordinator: Sendable {
                     )
                 )
             }
+            if Task.isCancelled { return .skipped }
             guard branchStatus.hasRemoteTrackingBranch else {
                 return PullPreparationDecision.skipped
             }

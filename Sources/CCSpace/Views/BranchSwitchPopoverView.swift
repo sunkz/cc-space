@@ -561,6 +561,9 @@ struct BranchSwitchRow: View {
                         resetTask = Task {
                             try? await Task.sleep(for: .seconds(1.5))
                             guard !Task.isCancelled else { return }
+                            // 只在仍是这一行复制过(对勾还属于本行)时才清除;否则连续复制 A→B 时
+                            // A 的旧复位任务会把 B 的对勾提前清掉。
+                            guard copiedBranch == branch else { return }
                             copiedBranch = nil
                         }
                     } label: {

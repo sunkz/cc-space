@@ -74,7 +74,14 @@ final class LayeringGuardTests: XCTestCase {
 
     /// Services 层不得反向依赖 Views 的类型(层倒置)。
     func test_servicesDoNotDependOnViewPayloadTypes() throws {
-        let forbidden = ["DiffWindowPayload", "BranchCompareWindowPayload", "CommitLogWindowPayload"]
+        let forbidden = [
+            "DiffWindowPayload",
+            "BranchCompareWindowPayload",
+            "CommitLogWindowPayload",
+            // 展示反馈模型仍定义在 Views;Services 只接收 style+message,再直接引用即层倒置。
+            "CCSpaceFeedback",
+            "CCSpaceFeedbackStyle",
+        ]
         var violations: [String] = []
 
         for url in try swiftFiles(in: "Sources/CCSpace/Services") {

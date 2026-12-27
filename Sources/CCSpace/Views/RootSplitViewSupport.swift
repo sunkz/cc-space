@@ -129,7 +129,11 @@ final class WorkplaceDetailActionCoordinator: ObservableObject {
                 guard Task.isCancelled == false else { return }
                 let feedback = successFeedback(result)
                 self?.publishFeedback(feedback, ownerWorkplaceID: ownerWorkplaceID)
-                NotificationService.shared.notify(actionName: actionName, feedback: feedback)
+                NotificationService.shared.notify(
+                    actionName: actionName,
+                    style: feedback?.style.notificationStyle,
+                    message: feedback?.message ?? ""
+                )
             } catch is CancellationError {
             } catch {
                 self?.publishFeedback(

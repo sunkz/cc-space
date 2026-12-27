@@ -29,6 +29,8 @@ struct RootSplitView: View {
     @State private var hasAppliedLaunchConfiguration = false
     @State private var showOnboarding = false
     @State private var appearanceFeedback: CCSpaceFeedback?
+    /// 引导 sheet 会盖住顶部横幅;损坏恢复提示先挂起,等引导关闭后再展示,避免用户根本看不到。
+    @State private var pendingOnboardingFeedback: CCSpaceFeedback?
     @State private var deduplicationNotices = DeduplicationNoticeQueue()
     /// 详情页分支快照的进程内缓存:随 `.id(workplace.id)` 销毁的 @State 会让每次切换重跑全量 git 扫描。
     @State private var branchSnapshotCache = WorkplaceBranchSnapshotCache()
@@ -165,6 +167,7 @@ struct RootSplitView: View {
                             repositoryStore: repositoryStore,
                             workplaceStore: workplaceStore,
                             gitService: gitService,
+                            repositoryInfoService: repositoryInfoService,
                             showOnboarding: $showOnboarding
                         )
                     case .workplaces:
@@ -254,11 +257,18 @@ struct RootSplitView: View {
                     if corruptedFiles == ["设置"] {
                         details.append("仓库与工作区记录未受影响。")
                     }
-                    appearanceFeedback = CCSpaceFeedback(
+                    let corruptFeedback = CCSpaceFeedback(
                         style: .warning,
                         message: "\(corruptedFiles.joined(separator: "、"))文件曾损坏并已恢复",
                         details: details.joined(separator: "\n")
                     )
+                    // 引导 sheet 的窗口会遮住顶部 overlay,且该横幅 3 秒后自动消失;
+                    // 有引导要弹时先挂起,等 onComplete 后再展示,保证用户能看到 .corrupt- 备份说明。
+                    if shouldShowOnboarding {
+                        pendingOnboardingFeedback = corruptFeedback
+                    } else {
+                        appearanceFeedback = corruptFeedback
+                    }
                 }
                 scheduleDiskRefresh()
                 if shouldShowOnboarding {
@@ -366,6 +376,10 @@ struct RootSplitView: View {
                 workplaceStore: workplaceStore,
                 onComplete: {
                     showOnboarding = false
+                    if let pending = pendingOnboardingFeedback {
+                        pendingOnboardingFeedback = nil
+                        appearanceFeedback = pending
+                    }
                 }
             )
             .interactiveDismissDisabled()
@@ -859,6 +873,7 @@ struct RootSplitView: View {
             installedTerminals: openActionsModel.installedTerminals,
             preferredOpenActionID: settingsStore.settings.preferredOpenActionID,
             branchSnapshotCache: branchSnapshotCache,
+            repositoryInfoService: repositoryInfoService,
             onSelectOpenAction: { actionID in
                 // 不用 `try?` 静默吞掉写盘失败:UI 行为不变(仍停在原选择),但失败必须留痕可查。
                 do {
@@ -1227,6 +1242,9 @@ struct RootSplitView: View {
             hasForcedRefreshInFlight: isInFlightDiskRefreshForced
         )
 
+        // 必须在置空**之前**捕获旧任务:先 cancel 再 nil、后面才读 refreshTask,会让 previousTask 恒为 nil,
+        // 新任务不等待旧任务释放 DiskRefreshService 的单飞闸门,refresh() 直接返回 0 个导入,强制刷新变成空操作。
+        let previousTask = refreshTask
         if refreshState.shouldTakeOverInFlightRefresh {
             refreshTask?.cancel()
             refreshTask = nil
@@ -1241,8 +1259,7 @@ struct RootSplitView: View {
         let generation = refreshGeneration
         isInFlightDiskRefreshForced = force
         // 接手式取消只是把旧任务推进取消状态:它多半正逐候选跑 ls-remote(秒级),要等回到下一个 `Task.isCancelled`
-        // 检查点才退出并 defer 释放 DiskRefreshService 的单飞闸门;新任务抢跑会 gate.begin 失败、静默返回 0 个纳入。
-        let previousTask = refreshTask
+        // 检查点才退出并 defer 释放 DiskRefreshService 的单飞闸门;新任务必须等它退出后再抢闸门。
         refreshTask = Task {
             await previousTask?.value
             let outcome = await diskRefreshService.refresh(rootPath: rootPath)

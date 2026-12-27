@@ -12,6 +12,8 @@ struct SidebarView: View {
     @State private var searchText = ""
     @State private var sortControlHovered = false
     @State private var createControlHovered = false
+    /// 相对时间文案的刷新时钟:侧栏不随详情页轮询重渲染时,「刚刚」会一直停在旧文案。
+    @State private var now = Date()
     @AppStorage("SidebarView.workplaceSortMode") private var workplaceSortMode: WorkplaceSortMode = .name
 
     private var presentationState: SidebarPresentationState {
@@ -31,7 +33,7 @@ struct SidebarView: View {
         // body 顶部各取一次沿渲染路径复用,避免一次渲染重复过滤/排序、逐行重建 Set。
         let state = presentationState
         let failedIDs = failedWorkplaceIDs
-        let currentTime = Date()
+        let currentTime = now
         return VStack(spacing: 0) {
             List(selection: $appViewModel.sidebarSelection) {
                 Section {
@@ -131,6 +133,17 @@ struct SidebarView: View {
                     .help("设置")
                     .accessibilityLabel("设置")
                 }
+            }
+        }
+        .task {
+            // 仅侧栏可见时每 30 秒刷新相对时间;不依赖详情页的分支轮询。
+            while Task.isCancelled == false {
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                } catch {
+                    return
+                }
+                now = Date()
             }
         }
     }

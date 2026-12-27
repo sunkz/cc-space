@@ -33,16 +33,20 @@ struct RepositorySettingsSection: View {
     /// 在途的 `ls-remote`:连同它属于哪一次呈现一起记账。取消只允许针对同一次呈现,
     /// 否则旧面板迟到的 `onDisappear` 会把新面板刚起的探测打成"探测失败"。
     @State private var mrRemoteProbe: (session: MRBranchPanelState.Session, task: Task<Void, Never>)?
-    /// 在途的默认分支补探:任务强引用 `RepositoryStore`,主窗口关闭→重开会换一个新 store 实例,
-    /// 这条没归宿的任务会以旧实例的内存快照整库回写,把期间删掉的仓库复活。
-    @State private var defaultBranchProbeTask: Task<Void, Never>?
-    /// 补探代际:`Task.isCancelled` 通过后、落笔前仍可能被新的补探取代,与 mrPanel 同用令牌兜住。
-    @State private var defaultBranchProbeSequence = 0
+    /// 在途的默认分支补探(按仓库隔离):单个全局任务槽会让"连续新增多个仓库/打开多个 MR 面板"
+    /// 互相取消,前一个仓库的 defaultBranch 永久为空。
+    @State private var defaultBranchProbeTasks: [UUID: Task<Void, Never>] = [:]
+    /// 每仓库补探代际:`Task.isCancelled` 通过后、落笔前仍可能被同仓库的新补探取代。
+    @State private var defaultBranchProbeSequences: [UUID: Int] = [:]
+    /// 备份导入/导出的后台任务与忙碌态:大备份读盘+JSON 解码可达秒级,不能卡主线程。
+    @State private var backupTask: Task<Void, Never>?
+    @State private var isBackupBusy = false
 
     init(
         repositoryStore: RepositoryStore,
         workplaceStore: WorkplaceStore,
         gitService: GitServicing,
+        repositoryInfoService: RepositoryInfoService,
         searchText: Binding<String>,
         scrollToRepository: @escaping (UUID) -> Void
     ) {
@@ -50,7 +54,7 @@ struct RepositorySettingsSection: View {
         self.workplaceStore = workplaceStore
         self._searchText = searchText
         self.scrollToRepository = scrollToRepository
-        infoService = RepositoryInfoService(gitService: gitService)
+        infoService = repositoryInfoService
     }
 
     private var repositories: [RepositoryConfig] {
@@ -71,16 +75,28 @@ struct RepositorySettingsSection: View {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        do {
-            let document = try repositoryStore.exportBackup(to: url)
-            feedback = RepositoryConfigFeedbackFactory.exportSuccess(
-                repositoryCount: document.repositories.count
-            )
-        } catch {
-            feedback = CCSpaceFeedbackFactory.actionError(
-                action: "导出仓库备份",
-                error: error
-            )
+        let repositories = repositoryStore.repositories
+        isBackupBusy = true
+        backupTask?.cancel()
+        backupTask = Task { @MainActor in
+            defer {
+                isBackupBusy = false
+                backupTask = nil
+            }
+            guard Task.isCancelled == false else { return }
+            do {
+                let document = try await Task.detached(priority: .userInitiated) {
+                    try RepositoryStore.exportBackupDocument(repositories: repositories, to: url)
+                }.value
+                feedback = RepositoryConfigFeedbackFactory.exportSuccess(
+                    repositoryCount: document.repositories.count
+                )
+            } catch {
+                feedback = CCSpaceFeedbackFactory.actionError(
+                    action: "导出仓库备份",
+                    error: error
+                )
+            }
         }
     }
 
@@ -94,14 +110,26 @@ struct RepositorySettingsSection: View {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        do {
-            let result = try repositoryStore.importBackup(from: url)
-            feedback = RepositoryConfigFeedbackFactory.importResult(result)
-        } catch {
-            feedback = CCSpaceFeedbackFactory.actionError(
-                action: "导入仓库备份",
-                error: error
-            )
+        isBackupBusy = true
+        backupTask?.cancel()
+        backupTask = Task { @MainActor in
+            defer {
+                isBackupBusy = false
+                backupTask = nil
+            }
+            guard Task.isCancelled == false else { return }
+            do {
+                let entries = try await Task.detached(priority: .userInitiated) {
+                    try RepositoryStore.decodeBackupEntries(from: url)
+                }.value
+                let result = try repositoryStore.importBackup(entries: entries)
+                feedback = RepositoryConfigFeedbackFactory.importResult(result)
+            } catch {
+                feedback = CCSpaceFeedbackFactory.actionError(
+                    action: "导入仓库备份",
+                    error: error
+                )
+            }
         }
     }
 
@@ -178,9 +206,12 @@ struct RepositorySettingsSection: View {
             justAddedResetTask = nil
             justAddedRepositoryID = nil
             cancelAllRemoteProbes()
-            defaultBranchProbeTask?.cancel()
-            defaultBranchProbeTask = nil
-            defaultBranchProbeSequence += 1
+            for task in defaultBranchProbeTasks.values { task.cancel() }
+            defaultBranchProbeTasks.removeAll()
+            defaultBranchProbeSequences.removeAll()
+            backupTask?.cancel()
+            backupTask = nil
+            isBackupBusy = false
         }
     }
 
@@ -438,6 +469,9 @@ struct RepositorySettingsSection: View {
     private func loadRemoteBranches(session: MRBranchPanelState.Session?, gitURL: String) {
         guard let session, let generation = mrPanel.beginLoad(session) else { return }
         cancelRemoteProbe(matching: session)
+        // 切到另一行面板时旧 session 的 task 会被下面直接覆盖,句柄丢失后再也取消不了;
+        // 这里无条件取消一次,防止 A 的 ls-remote 继续空跑。
+        mrRemoteProbe?.task.cancel()
         let infoService = infoService
         mrRemoteProbe = (
             session: session,
@@ -494,14 +528,19 @@ struct RepositorySettingsSection: View {
         }
         let infoService = infoService
         let repositoryStore = repositoryStore
-        defaultBranchProbeTask?.cancel()
-        defaultBranchProbeSequence += 1
-        let token = defaultBranchProbeSequence
-        defaultBranchProbeTask = Task { @MainActor in
+        defaultBranchProbeTasks[id]?.cancel()
+        let token = (defaultBranchProbeSequences[id] ?? 0) + 1
+        defaultBranchProbeSequences[id] = token
+        defaultBranchProbeTasks[id] = Task { @MainActor in
+            defer {
+                if defaultBranchProbeSequences[id] == token {
+                    defaultBranchProbeTasks[id] = nil
+                }
+            }
             let probeResult = await infoService.defaultBranch(for: gitURL)
-            // 令牌与取消双闸:视图已消失/已被新一次补探取代时不得再碰 store——那可能已是上一个窗口
-            // 实例的内存快照,整库回写会复活期间删掉的仓库。
-            guard !Task.isCancelled, token == defaultBranchProbeSequence else { return }
+            // 令牌与取消双闸:视图已消失/同一仓库已被新一次补探取代时不得再碰 store——那可能已是
+            // 上一个窗口实例的内存快照,整库回写会复活期间删掉的仓库。
+            guard !Task.isCancelled, token == defaultBranchProbeSequences[id] else { return }
             // 探测期间记录可能被改(换地址/删库/导入合并写了值),按回来后的实时值再判一次。
             let current = repositoryStore.repository(for: id)
             let branch = DefaultBranchWriteDecision.branchToWrite(
@@ -567,13 +606,14 @@ struct RepositorySettingsSection: View {
                 importRepositoriesBackup()
             }
             .ccspaceSecondaryActionButton()
+            .disabled(isBackupBusy)
             .ccspaceQuickHelp("从 JSON 文件导入仓库配置")
 
             Button("导出") {
                 exportRepositoriesBackup()
             }
             .ccspaceSecondaryActionButton()
-            .disabled(repositoryStore.repositories.isEmpty)
+            .disabled(repositoryStore.repositories.isEmpty || isBackupBusy)
             .ccspaceQuickHelp("将当前仓库配置导出为 JSON 备份")
         }
     }

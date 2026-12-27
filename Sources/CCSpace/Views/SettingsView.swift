@@ -12,6 +12,7 @@ struct SettingsView: View {
     @ObservedObject var repositoryStore: RepositoryStore
     @ObservedObject var workplaceStore: WorkplaceStore
     let gitService: GitServicing
+    let repositoryInfoService: RepositoryInfoService
     @Binding var showOnboarding: Bool
 
     @State private var saveFeedback: CCSpaceFeedback?
@@ -38,12 +39,14 @@ struct SettingsView: View {
         repositoryStore: RepositoryStore,
         workplaceStore: WorkplaceStore,
         gitService: GitServicing,
+        repositoryInfoService: RepositoryInfoService,
         showOnboarding: Binding<Bool>
     ) {
         self.settingsStore = settingsStore
         self.repositoryStore = repositoryStore
         self.workplaceStore = workplaceStore
         self.gitService = gitService
+        self.repositoryInfoService = repositoryInfoService
         self._showOnboarding = showOnboarding
         // 初值恒为 false:存在性一律由 `.task(id: savedPath)` 后台探测回写。
         // 这里原本写 `State(initialValue: Self.directoryExists(...))`,而 SwiftUI 在
@@ -97,6 +100,7 @@ struct SettingsView: View {
                         repositoryStore: repositoryStore,
                         workplaceStore: workplaceStore,
                         gitService: gitService,
+                        repositoryInfoService: repositoryInfoService,
                         searchText: $searchText,
                         // 新增仓库后把那一行滚进视野:滚动只能由持有 reader 的外层做。
                         scrollToRepository: { id in
@@ -193,6 +197,9 @@ struct SettingsView: View {
     private func refreshRootDirectoryExists() {
         rootDirectoryProbeRequestID += 1
         let requestID = rootDirectoryProbeRequestID
+        // 换根后旧路径的探测结论必须立即作废:否则新路径首帧会沿用 settled=true/exists=false
+        // 误报"目录不存在"(网盘/外置盘可能持续很久),反向则漏报。
+        rootDirectoryProbeSettled = false
         let path = savedPath
         Task { await probeRootDirectoryExists(path: path, requestID: requestID) }
     }

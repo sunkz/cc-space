@@ -55,16 +55,37 @@ struct WorkplaceRuntimeService {
         let fileSystemService = syncCoordinator.fileSystemService
         let lock = RepositoryOperationLock.shared
         try await lock.acquire(path: localPath)
+        // 取消回滚需要恢复入口状态,先留下原行快照。
+        let originalRow = workplaceStore.syncStates.first(where: {
+            $0.workplaceID == workplace.id && $0.repositoryID == repository.id
+        })
         // 持锁后立即把该行标为 .cloning 瞬态:删目录→克隆要数分钟,没有瞬态的话磁盘刷新会把
         // 这行归为"本地仓库缺失"的假失败(瞬态行被刷新豁免)。
         workplaceStore.setSyncStatus(.cloning, for: workplace.id, repositoryIDs: [repository.id])
         let retriedStates: [RepositorySyncState]
         do {
+            // 破坏性删除前在锁内紧邻复检(TOCTOU):等锁期间路径可能被替换成符号链接。
+            try LocalPathSafety.validateStrictlyContainedPath(localPath, within: workplace.path)
             try await Self.removeItemOffMainThread(fileSystemService, at: localPath)
             retriedStates = try await syncCoordinator.cloneRepositories(
                 repositories: [repository],
                 workplace: workplace
             )
+        } catch is CancellationError {
+            await lock.release(path: localPath)
+            // 取消不是失败:恢复入口状态并原样上抛,与 push/pull/批量切分支的取消口径一致。
+            if let originalRow, var row = workplaceStore.syncStates.first(where: {
+                $0.workplaceID == workplace.id && $0.repositoryID == repository.id
+            }) {
+                row.status = originalRow.status
+                row.lastError = originalRow.lastError
+                let localPathForProbe = localPath
+                row.hasLocalDirectory = await Task.detached(priority: .userInitiated) {
+                    FileManager.default.fileExists(atPath: localPathForProbe)
+                }.value
+                workplaceStore.updateSyncStates([row])
+            }
+            throw CancellationError()
         } catch {
             await lock.release(path: localPath)
             // 瞬态必须归位成本轮失败:本进程内没有驱动器会把 .cloning 改回终态
@@ -664,6 +685,14 @@ struct WorkplaceRuntimeService {
                     "event=delete_workplace_blocked root_path=\(self.workplaceRootPath, privacy: .public) workplace_path=\(workplace.path, privacy: .public)"
                 )
                 throw deleteError
+            }
+            // 递归删除会打进树内子工作区:其本地仓库有未提交改动时会被一并删除,且记录随后失效。
+            // 与改名路径的 nestedWorkplaceBlocksRename 保持同一 fail-closed 口径。
+            if let nested = workplaceStore.workplaces.first(where: { candidate in
+                candidate.id != workplace.id &&
+                    LocalPathSafety.isWithinDirectory(candidate.path, rootPath: workplace.path)
+            }) {
+                throw WorkplaceDeletionError.nestedWorkplacePresent(name: nested.name)
             }
             let repoIDs = Set(originalStates.map(\.repositoryID))
             workplaceStore.setSyncStatus(.removing, for: workplace.id, repositoryIDs: repoIDs)

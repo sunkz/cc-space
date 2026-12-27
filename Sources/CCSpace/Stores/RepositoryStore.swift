@@ -122,6 +122,7 @@ final class RepositoryStore: ObservableObject {
         // 抢救子集的回写必须排在 preserveCorruptFile **之后**(口径同 WorkplaceStore):save 走 rename
         // 原子覆写,先回写就把磁盘上的损坏字节销毁,随后 preserveCorruptFile 会把刚写好的子集改名拿走。
         var salvagedSubsetNeedsRewrite = false
+        var needsDefaultRewrite = false
         do {
             self.repositories = RepositoryStore.deduplicatedIDs(
                 try fileStore.loadIfPresent([RepositoryConfig].self, from: "repositories.json", default: [])
@@ -139,10 +140,11 @@ final class RepositoryStore: ObservableObject {
                 salvagedSubsetNeedsRewrite = true
             } else {
                 self.repositories = []
+                needsDefaultRewrite = true
             }
             fileStore.preserveCorruptFile(named: "repositories.json")
         }
-        if salvagedSubsetNeedsRewrite {
+        if salvagedSubsetNeedsRewrite || needsDefaultRewrite {
             do {
                 try fileStore.save(self.repositories, as: "repositories.json")
             } catch {
@@ -179,7 +181,7 @@ final class RepositoryStore: ObservableObject {
         }
     }
 
-    private func makeBackupEncoder() -> JSONEncoder {
+    nonisolated private static func makeBackupEncoder() -> JSONEncoder {
         JSONFileStore.makeEncoder()
     }
 
@@ -632,6 +634,15 @@ final class RepositoryStore: ObservableObject {
     }
 
     func exportBackup(to fileURL: URL) throws -> RepositoryBackupDocument {
+        try Self.exportBackupDocument(repositories: repositories, to: fileURL)
+    }
+
+    /// nonisolated:编码+写盘是重活,设置页/引导页可把它挪到后台(见 RepositoryConfigView / OnboardingView),
+    /// 主线程只保留合并落盘。
+    nonisolated static func exportBackupDocument(
+        repositories: [RepositoryConfig],
+        to fileURL: URL
+    ) throws -> RepositoryBackupDocument {
         let document = RepositoryBackupDocument(
             repositories: repositories.map {
                 RepositoryBackupEntry(
@@ -641,7 +652,7 @@ final class RepositoryStore: ObservableObject {
                 )
             }
         )
-        let encoder = makeBackupEncoder()
+        let encoder = Self.makeBackupEncoder()
         let data = try encoder.encode(document)
         let directoryURL = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)

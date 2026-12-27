@@ -399,7 +399,7 @@ struct SidebarWorkplaceRowView: View {
                     // opacity-0 只是视觉隐藏:命中区与无障碍元素仍在,不可见时须同时关掉命中与 VoiceOver,
                     // 否则会点空白误触置顶、读出屏幕上并不存在的按钮(置顶入口另有右键菜单,不因此丢失可达性)。
                     .allowsHitTesting(workplace.isPinned || isHovered)
-                    .accessibilityHidden(workplace.isPinned || isHovered == false)
+                    .accessibilityHidden(!(workplace.isPinned || isHovered))
                     .accessibilityLabel(workplace.isPinned ? "取消置顶" : "置顶工作区")
                 }
                 if let color = rowPresentationState.statusIndicatorColor {
@@ -489,12 +489,18 @@ struct SidebarSearchFocusRelinquisher: NSViewRepresentable {
         // 接管要推迟到本轮视图更新之后:同步做读到的是点击前的旧第一响应者;
         // 而启动恢复选中项那一轮 SwiftUI 还在重建侧栏,立刻把刚建出来的列表设成第一响应者
         // 会让宿主窗口直接消失(实测:0ms 必现,≥200ms 两条路径都正常)。
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.handoffSettleDelay) { [weak nsView] in
-            guard let nsView else { return }
+        // 用可取消的 WorkItem:用户点完工作区又立刻点进搜索框时,旧回调不得把焦点抢回列表。
+        coordinator.focusHandoffWorkItem?.cancel()
+        let expectedSelection = selectedWorkplaceID
+        let workItem = DispatchWorkItem { [weak nsView, weak coordinator] in
+            guard let nsView, let coordinator,
+                  coordinator.lastSelectedWorkplaceID == expectedSelection else { return }
             MainActor.assumeIsolated {
                 Self.relinquishFocus(from: nsView)
             }
         }
+        coordinator.focusHandoffWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.handoffSettleDelay, execute: workItem)
     }
 
     @MainActor
@@ -543,9 +549,15 @@ struct SidebarSearchFocusRelinquisher: NSViewRepresentable {
 
     final class Coordinator {
         var lastSelectedWorkplaceID: UUID?
+        /// 待执行的焦点移交;选中项变化/视图消失时可取消,避免旧回调抢走用户刚点进搜索框的焦点。
+        var focusHandoffWorkItem: DispatchWorkItem?
 
         init(lastSelectedWorkplaceID: UUID?) {
             self.lastSelectedWorkplaceID = lastSelectedWorkplaceID
+        }
+
+        deinit {
+            focusHandoffWorkItem?.cancel()
         }
     }
 }

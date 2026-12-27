@@ -67,6 +67,9 @@ struct GitProcessRunner {
     /// internal 供单测注入 loader,区分 nil(没读成功)与 [](确实没配 helper)两种空值。
     actor UserCredentialHelperCache {
         private var cached: [String]?
+        /// 进行中的发现任务:actor 在 `await loader()` 期间可重入,没有它时并发首批调用
+        /// 会各起一个 `git config` 进程(启动多仓扫描可达数十个)。
+        private var inFlight: Task<[String]?, Never>?
 
         func helpers() async -> [String] {
             await helpers(loader: {
@@ -77,9 +80,17 @@ struct GitProcessRunner {
             })
         }
 
-        func helpers(loader: @Sendable () async -> [String]?) async -> [String] {
+        func helpers(loader: @escaping @Sendable () async -> [String]?) async -> [String] {
             if let cached { return cached }
-            guard let loaded = await loader() else {
+            if let inFlight {
+                _ = await inFlight.value
+                return cached ?? []
+            }
+            let task = Task { await loader() }
+            inFlight = task
+            let loaded = await task.value
+            inFlight = nil
+            guard let loaded else {
                 // nil=没读成功:本轮 fail-closed 返回空但不入缓存,下次重试(见 userHelpersCache)。
                 return []
             }
@@ -131,12 +142,23 @@ struct GitProcessRunner {
             guard processBox.process.isRunning else { return }
             Self.objCBridgedTerminate(processBox.process)
         }
+        // SIGTERM 可能被挂起的 git(等锁/D 状态 IO)吞掉,`waitUntilExit` 将无限挂起并冻住
+        // 所有后续 git 调用;超时后再给一次 SIGKILL 兜底。
+        let forceKillWork = DispatchWorkItem {
+            guard processBox.process.isRunning else { return }
+            kill(processBox.process.processIdentifier, SIGKILL)
+        }
         DispatchQueue.global(qos: .utility).asyncAfter(
             deadline: .now() + Self.credentialDiscoveryTimeout,
             execute: timeoutWork
         )
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + Self.credentialDiscoveryTimeout + 2,
+            execute: forceKillWork
+        )
         process.waitUntilExit()
         timeoutWork.cancel()
+        forceKillWork.cancel()
 
         // 被信号终止(含上面那次超时兜底)不等于"没有配置"。
         guard process.terminationReason == .exit else { return nil }
@@ -388,6 +410,9 @@ struct GitProcessRunner {
                     guard Self.objCBridgedIsRunning(processBox.process) else { return }
                     guard continuationClaim.claim() else { return }
                     Self.objCBridgedTerminate(processBox.process)
+                    // 与取消/超限路径同构:SIGTERM 可能被吞,超时必须升级 SIGKILL,
+                    // 否则调用方要额外等满排水兜底时限才收到 timedOut。
+                    Self.scheduleSIGKILLEscalation(processBox: processBox)
                     scheduleDrainFallback(true) {
                         continuationBox.resume(
                             throwing: GitProcessExecutionError.timedOut(

@@ -35,14 +35,16 @@ struct WorkplaceCreateView: View {
         self.onDismiss = onDismiss
         _name = State(initialValue: initialSeed.name)
         _branch = State(initialValue: initialSeed.branch)
-        _selectedIDs = State(initialValue: initialSeed.selectedRepositoryIDs)
+        // 只保留当前仓库池中的 id:孤儿/损坏 seed 不可勾选,却会让 canSubmit 误判可提交、提交时又被过滤成空。
+        let liveIDs = Set(repositoryStore.repositories.map(\.id))
+        _selectedIDs = State(initialValue: initialSeed.selectedRepositoryIDs.filter { liveIDs.contains($0) })
     }
 
     private var presentationState: WorkplaceCreatePresentationState {
         WorkplaceCreatePresentationState(
             name: name,
             branch: branch,
-            selectedRepositoryCount: selectedIDs.count,
+            selectedRepositoryCount: selectedIDs.intersection(Set(repositoryStore.repositories.map(\.id))).count,
             rootPath: settingsStore.settings.workplaceRootPath,
             isSubmitting: isSubmitting
         )
@@ -169,6 +171,11 @@ struct WorkplaceCreateView: View {
         .navigationTitle("创建工作区")
         .ccspaceAutoDismissFeedback($feedback)
         .interactiveDismissDisabled(isSubmitting)
+        .onDisappear {
+            // 宿主销毁/窗口关闭时不留克隆任务空转;取消走 Service 的清理通道。
+            submitTask?.cancel()
+            submitTask = nil
+        }
         .onAppear {
             applySeed(initialSeed)
         }

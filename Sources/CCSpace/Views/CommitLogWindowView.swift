@@ -41,6 +41,9 @@ struct CommitLogWindowView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
     @State private var searchText = ""
+    /// payload 切换时程序性清空搜索框会触发 `.onChange(of: searchText)` 的防抖搜索,
+    /// 300ms 后多余地再发一次 `.firstPageQuietly`;用它跳过那一次。
+    @State private var isResettingSearchText = false
     @State private var isUnpushedOnly = false
     @State private var hasMore = false
     /// 程序性重置"仅看未推送"(换 payload / 换分支)时置真,由 onChange 消费一次即复位:
@@ -168,7 +171,11 @@ struct CommitLogWindowView: View {
             isLoading = true
             isLoadingMore = false
             errorMessage = nil
-            searchText = ""
+            // 只有确实会触发 onChange 时才置抑制标志;本来就是空串时置了会残留,吞掉用户下一次输入。
+            if searchText.isEmpty == false {
+                isResettingSearchText = true
+                searchText = ""
+            }
             resetUnpushedOnlyProgrammatically()
             hasMore = false
             hasLoadedInitialData = false
@@ -310,6 +317,10 @@ struct CommitLogWindowView: View {
             .accessibilityLabel("刷新")
         }
         .onChange(of: searchText) { _, _ in
+            if isResettingSearchText {
+                isResettingSearchText = false
+                return
+            }
             // 关键词进 git 查询,防抖避免一串击键排成一串历史扫描;清空同样走这条路回无过滤首页。
             scheduleSearchReload()
         }

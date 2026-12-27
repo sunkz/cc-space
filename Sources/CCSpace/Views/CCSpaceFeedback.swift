@@ -46,6 +46,18 @@ enum CCSpaceFeedbackStyle: Equatable {
     }
 }
 
+extension CCSpaceFeedbackStyle {
+    /// 展示层样式到通知层样式的映射(Views → Services 方向,保持 Services 不依赖 Views)。
+    var notificationStyle: NotificationStyle {
+        switch self {
+        case .success: return .success
+        case .info: return .info
+        case .warning: return .warning
+        case .error: return .error
+        }
+    }
+}
+
 struct CCSpaceFeedback: Equatable {
     let style: CCSpaceFeedbackStyle
     let message: String
@@ -112,6 +124,10 @@ struct CCSpaceFeedbackBanner: View {
             }
         }
         .ccspaceInsetPanel(background: feedback.style.backgroundColor)
+        // 同一宿主连续展示不同反馈时,上一条的"展开详情"不应让下一条默认展开。
+        .onChange(of: feedback) { _, _ in
+            isDetailsExpanded = false
+        }
     }
 }
 

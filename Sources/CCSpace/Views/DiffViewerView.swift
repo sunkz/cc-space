@@ -321,61 +321,77 @@ private struct DiffFileCard: View {
     }
 
     private var header: some View {
-        Button {
-            withAnimation(.snappy(duration: 0.2)) {
-                isExpanded.toggle()
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: changeTypeIcon)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(changeTypeColor)
-                    .frame(width: 22, height: 22)
-                    .background(changeTypeColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(diff.fileName)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if diff.filePath != diff.fileName {
-                        Text(diff.filePath)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+        // 展开/折叠与"丢弃改动"必须是并列按钮:SwiftUI 不支持嵌套 Button,
+        // 外层整行 Button 里再放丢弃 Button,点击会被外层吞掉或同时触发折叠。
+        HStack(spacing: 8) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: changeTypeIcon)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(changeTypeColor)
+                        .frame(width: 22, height: 22)
+                        .background(changeTypeColor.opacity(0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(diff.fileName)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if diff.filePath != diff.fileName {
+                            Text(diff.filePath)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
+                    Spacer(minLength: 8)
                 }
-                Spacer(minLength: 8)
-                if let onDiscard {
-                    Button {
-                        onDiscard()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(isDiscardHovered ? Color.red : Color.secondary)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                isDiscardHovered ? Color.red.opacity(0.1) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { isDiscardHovered = $0 }
-                    .accessibilityLabel("丢弃该文件的全部改动，恢复到上次提交")
-                    .help("丢弃该文件的全部改动，恢复到上次提交")
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "折叠文件改动" : "展开文件改动")
+
+            if let onDiscard {
+                Button {
+                    onDiscard()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isDiscardHovered ? Color.red : Color.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            isDiscardHovered ? Color.red.opacity(0.1) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
                 }
-                statBadges
+                .buttonStyle(.plain)
+                .onHover { isDiscardHovered = $0 }
+                .accessibilityLabel("丢弃该文件的全部改动，恢复到上次提交")
+                .help("丢弃该文件的全部改动，恢复到上次提交")
+            }
+            statBadges
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded ? "折叠文件改动" : "展开文件改动")
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     @ViewBuilder

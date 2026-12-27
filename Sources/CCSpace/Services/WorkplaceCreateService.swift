@@ -63,11 +63,16 @@ struct WorkplaceCreateService {
 
         let workplace: Workplace
         do {
+            // 目录可能在网盘/外置盘上:持锁后到后台探一次,避免 Store 的 @MainActor 同步 stat 卡 UI。
+            let targetExistsOnDisk = await Task.detached(priority: .userInitiated) {
+                FileManager.default.fileExists(atPath: candidatePath)
+            }.value
             workplace = try workplaceStore.createWorkplace(
                 name: name,
                 rootPath: rootPath,
                 selectedRepositories: selectedRepositories,
-                branch: normalizedBranch
+                branch: normalizedBranch,
+                knownTargetExistsOnDisk: targetExistsOnDisk
             )
         } catch {
             for path in acquiredPaths.reversed() {
@@ -94,6 +99,8 @@ struct WorkplaceCreateService {
                 )
             }
             do {
+                // 破坏性删除前紧邻复检(TOCTOU):等锁/克隆期间路径可能被替换成符号链接。
+                try LocalPathSafety.validateStrictlyContainedPath(workplace.path, within: trimmedRootPath)
                 // 半克隆树可达数 GB,递归删除必须移出主线程;仍要"删完再放锁":删除 await 完成后才走到下面的 release。
                 try await Self.removeItemOffMainThread(
                     syncCoordinator.fileSystemService,

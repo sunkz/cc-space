@@ -178,6 +178,14 @@ enum LocalPathSafety {
         return loweredPath == loweredPrefix || loweredPath.hasPrefix(loweredPrefix + "/")
     }
 
+    /// 卷是否区分文件名大小写。查询失败按"不区分"处理(与 `volumeMayBeCaseInsensitive` 的 fail-open 一致):
+    /// 默认 macOS 卷不区分,仅大小写改名指向同一目录,不应触发嵌套工作区阻断。
+    static func volumeSupportsCaseSensitiveNames(atPath path: String) -> Bool {
+        (try? URL(fileURLWithPath: path)
+            .resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? false
+    }
+
     /// 该路径所在卷是否**可能**大小写不敏感。查询失败时**有意按"可能"处理**(fail-open):属环境异常,
     /// 沿用既有放宽,避免把默认卷上的合法受管路径误判越界。
     private static func volumeMayBeCaseInsensitive(atPath path: String) -> Bool {

@@ -49,6 +49,15 @@ final class SettingsStore: ObservableObject {
             fileStore.preserveCorruptFile(named: "settings.json")
             self.settings = AppSettings(workplaceRootPath: "")
             didRecoverFromCorruptFile = true
+            // 保全原文件后立刻落一份默认值:否则本次会话若再无写盘,下次启动读不到文件,
+            // didRecoverFromCorruptFile 为 false,用户看不到"配置曾损坏"的提示与 .corrupt- 线索。
+            do {
+                try fileStore.save(self.settings, as: "settings.json")
+            } catch {
+                settingsStoreLog.error(
+                    "event=recovered_settings_rewrite_failed reason=\(error.localizedDescription, privacy: .public)"
+                )
+            }
         }
     }
 

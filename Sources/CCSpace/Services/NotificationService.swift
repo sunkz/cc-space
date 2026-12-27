@@ -112,18 +112,18 @@ final class NotificationService {
         }
     }
 
-    func notify(actionName: String, feedback: CCSpaceFeedback?) {
-        guard let feedback else { return }
-        switch feedback.style {
+    /// 不依赖 Views 的反馈模型:由调用方把展示层 feedback 映射成 style+message,
+    /// 避免 Services 反向依赖 Views(AGENTS.md 分层约定)。
+    func notify(actionName: String, style: NotificationStyle?, message: String) {
+        guard let style else { return }
+        let title: String
+        switch style {
         case .error:
-            send(title: "\(actionName)失败", body: feedback.message, style: .error)
-        case .success:
-            send(title: "\(actionName)完成", body: feedback.message, style: .success)
-        case .warning:
-            send(title: "\(actionName)完成", body: feedback.message, style: .warning)
-        case .info:
-            send(title: "\(actionName)完成", body: feedback.message, style: .info)
+            title = "\(actionName)失败"
+        case .success, .warning, .info:
+            title = "\(actionName)完成"
         }
+        send(title: title, body: message, style: style)
     }
 }
 

@@ -60,7 +60,12 @@ struct JSONFileStore: Sendable {
         let cutoff = Date().addingTimeInterval(-interval)
         // 事务清单必须先于暂存目录清理处理:未完成事务的暂存目录里装着回滚所需的
         // backup/,一旦被当作普通残留删掉,旧值就再也还不回去了。
-        recoverInterruptedTransactions(in: rootDirectory, fileManager: fileManager, cutoff: cutoff)
+        // 返回"本次未能自动恢复、必须保留待下次启动重试"的暂存目录名,后面的普通残留清理要跳过它们。
+        let unrecoverableStagingDirectories = recoverInterruptedTransactions(
+            in: rootDirectory,
+            fileManager: fileManager,
+            cutoff: cutoff
+        )
 
         guard let entries = try? fileManager.contentsOfDirectory(
             at: rootDirectory,
@@ -69,6 +74,9 @@ struct JSONFileStore: Sendable {
             return
         }
         for url in entries where url.lastPathComponent.hasPrefix(stagingDirectoryPrefix) {
+            guard unrecoverableStagingDirectories.contains(url.lastPathComponent) == false else {
+                continue // 恢复失败的暂存目录还要留到下次启动重试,不能当普通残留清掉
+            }
             let modifiedAt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                 ?? .distantPast
             guard modifiedAt < cutoff else { continue }
@@ -118,12 +126,13 @@ struct JSONFileStore: Sendable {
         in rootDirectory: URL,
         fileManager: FileManager,
         cutoff: Date
-    ) {
+    ) -> Set<String> {
+        var unrecoverableStagingNames: Set<String> = []
         guard let entries = try? fileManager.contentsOfDirectory(
             at: rootDirectory,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) else {
-            return
+            return unrecoverableStagingNames
         }
         for url in entries where url.lastPathComponent.hasPrefix(transactionManifestPrefix) {
             let modifiedAt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
@@ -184,11 +193,13 @@ struct JSONFileStore: Sendable {
                 }
             }
             guard restoreFailed == false else {
-                continue // 保留清单与暂存目录,下次启动重试
+                unrecoverableStagingNames.insert(manifest.stagingDirectoryName)
+                continue // 保留清单与暂存目录,下次启动重试(普通残留清理会跳过它)
             }
             try? fileManager.removeItem(at: stagingDirectory)
             try? fileManager.removeItem(at: url)
         }
+        return unrecoverableStagingNames
     }
 
     /// rename 只保证目录项原子性,不保证内容先落盘:系统崩溃/断电后目标可能已就位却是空/零页。
@@ -388,10 +399,14 @@ struct JSONFileStore: Sendable {
                     let destinationURL = rootDirectory.appendingPathComponent(document.fileName)
                     if FileManager.default.fileExists(atPath: destinationURL.path) {
                         let backupURL = backupDirectory.appendingPathComponent(document.fileName)
-                        try FileManager.default.copyItem(at: destinationURL, to: backupURL)
+                        // 先复制到 `.tmp` 再改名:copyItem 在磁盘满等情况下失败时可能留下半截文件,
+                        // 若直接写成正式备份名,回滚会把截断内容换回正式文件(最需要保数据的时刻丢数据)。
+                        let backupTempURL = backupDirectory.appendingPathComponent(document.fileName + ".tmp")
+                        try FileManager.default.copyItem(at: destinationURL, to: backupTempURL)
                         // 备份是跨启动恢复(recoverInterruptedTransactions)换回旧内容的来源:
                         // copyItem 不 fsync,断电后暂存里的备份可能是零页,回滚即把损坏写回正式文件。
-                        try Self.fsyncFile(atPath: backupURL.path)
+                        try Self.fsyncFile(atPath: backupTempURL.path)
+                        try FileManager.default.moveItem(at: backupTempURL, to: backupURL)
                         try Self.atomicReplace(stagedURL: stagedURL, destinationURL: destinationURL)
                     } else {
                         try FileManager.default.moveItem(at: stagedURL, to: destinationURL)

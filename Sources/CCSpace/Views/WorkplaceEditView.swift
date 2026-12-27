@@ -56,7 +56,17 @@ struct WorkplaceEditView: View {
         self.syncStates = syncStates
         self.onSave = onSave
         _baseline = State(initialValue: workplace)
-        _selectedRepositoryIDs = State(initialValue: Set(workplace.selectedRepositoryIDs))
+        // 勾选初值只取表单里真实可见的选项:孤儿 sync state 若因重名被 editOptions 跳过,
+        // 它在 baseline 里却不可取消——提交时会被当成"移除"删目录却不弹确认。
+        // 用可见选项交集后,这类隐形项会进入 removedCount,从而正常触发移除确认。
+        let visibleOptionIDs = Set(
+            WorkplaceSelectableRepositoryFactory.editOptions(
+                workplace: workplace,
+                repositories: repositories,
+                syncStates: syncStates
+            ).map(\.id)
+        )
+        _selectedRepositoryIDs = State(initialValue: Set(workplace.selectedRepositoryIDs).intersection(visibleOptionIDs))
         _name = State(initialValue: workplace.name)
         _branch = State(initialValue: workplace.branch ?? "")
     }
@@ -192,6 +202,11 @@ struct WorkplaceEditView: View {
         .navigationTitle("编辑工作区")
         .ccspaceAutoDismissFeedback($feedback)
         .interactiveDismissDisabled(isSaving)
+        .onDisappear {
+            // 宿主销毁/窗口关闭时不留保存任务继续回写已销毁视图;取消走 Service 的整单回滚。
+            saveTask?.cancel()
+            saveTask = nil
+        }
         .confirmationDialog(
             "确认保存这些改动？",
             isPresented: $isConfirmingRepositoryRemoval,

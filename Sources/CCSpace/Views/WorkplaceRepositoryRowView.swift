@@ -180,7 +180,7 @@ struct WorkplaceRepositoryRowView: View {
                     // opacity-0 只隐藏视觉:命中区与无障碍元素还在,不可见时一并关掉,
                     // 否则会点空白误触置顶、VoiceOver 读出屏幕上不存在的按钮(置顶入口在溢出/右键菜单常驻)。
                     .allowsHitTesting(isPinned || isHovered)
-                    .accessibilityHidden(isPinned || isHovered == false)
+                    .accessibilityHidden(!(isPinned || isHovered))
                     .accessibilityLabel(isPinned ? "取消置顶" : "置顶仓库")
 
                     HStack(alignment: .center, spacing: 8) {
@@ -637,9 +637,16 @@ struct WorkplaceRepositoryRowView: View {
         stashTask = Task {
             guard let entries = await infoService.stashList(localPath: localPath) else {
                 guard !Task.isCancelled else { return }
+                // stashList 的 nil 既可能是目录缺失,也可能是 git 超时/读取失败;先区分再给文案,
+                // 不能一律报"本地目录不存在"误导排查。
+                let directoryExists = await Task.detached(priority: .userInitiated) {
+                    infoService.directoryExists(at: localPath)
+                }.value
                 await MainActor.run {
                     guard generation == stashGeneration else { return }
-                    stashError = "本地目录不存在：\(localPath)"
+                    stashError = directoryExists
+                        ? "读取 Stash 列表失败，请稍后重试"
+                        : "本地目录不存在：\(localPath)"
                     isLoadingStash = false
                 }
                 return
@@ -890,13 +897,20 @@ struct WorkplaceRepositoryRowView: View {
         rowState: WorkplaceRepositoryRowPresentationState
     ) -> some View {
         Button(role: .destructive) {
-            // 目录探测收敛到触发时刻:body 路径零 IO(见 deleteConfirmation 注释)。
-            deleteConfirmation = WorkplaceRepositoryDeleteConfirmationState(
-                repositoryName: displayName,
-                localPath: state.localPath,
-                directoryPath: existingDirectoryPath(state.localPath)
-            )
-            showingDeleteConfirmation = true
+            // 目录探测收敛到触发时刻且移出主线程(见 deleteConfirmation 注释)。
+            let localPath = state.localPath
+            let repositoryName = displayName
+            Task { @MainActor in
+                let directoryPath = await Task.detached(priority: .userInitiated) {
+                    existingDirectoryPath(localPath)
+                }.value
+                deleteConfirmation = WorkplaceRepositoryDeleteConfirmationState(
+                    repositoryName: repositoryName,
+                    localPath: localPath,
+                    directoryPath: directoryPath
+                )
+                showingDeleteConfirmation = true
+            }
         } label: {
             Label("删除仓库", systemImage: "trash")
         }

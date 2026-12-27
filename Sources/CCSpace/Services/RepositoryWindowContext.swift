@@ -131,9 +131,16 @@ final class RepositoryWindowContext: ObservableObject {
             currentBranch: currentBranch
         ) else { return nil }
         let service = gitService
-        return await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) {
             await strategy.fileContent(entry: entry, localPath: directory, gitService: service)
-        }.value
+        }
+        // detached 本身不继承取消:外层窗口关闭/换 payload 时显式把取消转发给子任务,
+        // 让其中的 git/读盘尽快停止,而不是照跑完再丢掉结果。
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// 分支比较 diff 的加载结果:成功携带 entries 与分歧统计;失败带用户文案;

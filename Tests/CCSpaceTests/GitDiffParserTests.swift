@@ -185,6 +185,26 @@ final class GitDiffParserTests: XCTestCase {
         XCTAssertTrue(entries[0].patch.contains("+new line"))
     }
 
+    func test_renameWithCommonDirectorySuffixKeepsSuffixAndPatch() {
+        // 只移动文件所在目录、文件名不变时 git 输出 `src/{old => new}/file`,
+        // 花括号后还有公共后缀,必须一并拼回,否则 filePath 变成 `new}/file` 且 patch 匹配失败。
+        let output = """
+        0\t0\tsrc/{old => new}/file.swift
+
+        diff --git a/src/old/file.swift b/src/new/file.swift
+        similarity index 100%
+        rename from src/old/file.swift
+        rename to src/new/file.swift
+        """
+        let entries = GitDiffParser.parse(output: output)
+
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].filePath, "src/new/file.swift")
+        XCTAssertEqual(entries[0].changeType, .renamed)
+        XCTAssertFalse(entries[0].patch.isEmpty)
+        XCTAssertTrue(entries[0].patch.contains("diff --git a/src/old/file.swift b/src/new/file.swift"))
+    }
+
     func test_renameAtRepositoryRootDropsBraces() {
         let output = """
         1\t0\t{old.txt => new.txt}

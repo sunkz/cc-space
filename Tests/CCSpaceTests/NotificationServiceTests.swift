@@ -59,9 +59,9 @@ final class NotificationServiceTests: XCTestCase {
         // 无 bundle 环境下 send/notify 须在触达任何系统 API 前返回:不崩溃、不排队回调。
         service.send(title: "克隆完成", body: "demo repo", style: .success)
         service.send(title: "同步失败", body: "network down", style: .error)
-        service.notify(actionName: "同步", feedback: CCSpaceFeedback(style: .error, message: "拉取失败"))
-        service.notify(actionName: "同步", feedback: CCSpaceFeedback(style: .success, message: "已更新"))
-        service.notify(actionName: "同步", feedback: nil)
+        service.notify(actionName: "同步", style: .error, message: "拉取失败")
+        service.notify(actionName: "同步", style: .success, message: "已更新")
+        service.notify(actionName: "同步", style: nil, message: "")
 
         // send 未推进授权状态机:后续授权请求仍走同步重放路径,回调立即落地。
         let results = AuthorizationResultsBox()

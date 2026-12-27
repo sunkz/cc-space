@@ -103,6 +103,8 @@ enum WorkplaceDeletionError: LocalizedError, Equatable {
     case removalFailed(path: String, reason: String)
     /// 删除期间树内不断出现未罩住锁的新路径(并发编辑在工作区里加仓库)。
     case treeChangingDuringRemoval(path: String, paths: [String])
+    /// 该工作区目录内还住着子工作区:递归删除会连同子工作区的本地仓库一起删掉。
+    case nestedWorkplacePresent(name: String)
 
     var errorDescription: String? {
         switch self {
@@ -133,6 +135,11 @@ enum WorkplaceDeletionError: LocalizedError, Equatable {
             该工作区目录内正在并发新增仓库，删除已中止（继续删除会破坏这些仓库的写入）。请稍后重试。
             目录：\(path)
             相关路径：\(paths.prefix(3).joined(separator: "、"))
+            """
+        case .nestedWorkplacePresent(let name):
+            return """
+            该工作区目录内还有子工作区「\(name)」，递归删除会连同子工作区的本地仓库一起删除。
+            请先删除或移出子工作区后再删除当前工作区。
             """
         }
     }

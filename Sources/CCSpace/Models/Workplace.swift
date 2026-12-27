@@ -57,7 +57,11 @@ struct Workplace: Codable, Equatable, Identifiable, Sendable {
         selectedRepositoryIDs = try container.decode([UUID].self, forKey: .selectedRepositoryIDs)
         branch = try container.decodeIfPresent(String.self, forKey: .branch)
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
-        pinnedRepositoryIDs = try container.decodeIfPresent([UUID].self, forKey: .pinnedRepositoryIDs) ?? []
+        let rawPinned = try container.decodeIfPresent([UUID].self, forKey: .pinnedRepositoryIDs) ?? []
+        // 不变式收敛:pinned ⊆ selected 且去重。手改/旧数据里的悬空 pinned id 没有 UI 入口能清掉。
+        let selectedSet = Set(selectedRepositoryIDs)
+        var seenPinned = Set<UUID>()
+        pinnedRepositoryIDs = rawPinned.filter { selectedSet.contains($0) && seenPinned.insert($0).inserted }
         isArchived = try container.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)

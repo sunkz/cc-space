@@ -157,6 +157,8 @@ struct WorkplaceDetailView: View {
             hasher.combine(state.status)
             hasher.combine(state.lastError)
             hasher.combine(state.lastSyncedAt)
+            // 启动校正可能只把 hasLocalDirectory 从 false 改 true,其它字段不变;漏了它就不会触发分支加载。
+            hasher.combine(state.hasLocalDirectory)
         }
         hasher.combine(workplace.branch)
         hasher.combine(branchRefreshSeed)
@@ -188,6 +190,7 @@ struct WorkplaceDetailView: View {
         installedTerminals: [ExternalEditor],
         preferredOpenActionID: String?,
         branchSnapshotCache: WorkplaceBranchSnapshotCache,
+        repositoryInfoService: RepositoryInfoService? = nil,
         onSelectOpenAction: @escaping (String) -> Void
     ) {
         self.workplace = workplace
@@ -206,7 +209,7 @@ struct WorkplaceDetailView: View {
         // 视图带 `.id(workplace.id)`,切换即新建身份,这个初值每次切换都会真正生效;
         // 同一工作区内的重复求值由 State 的"只在身份新建时取初值"挡掉,不会覆盖已回填的快照。
         _branchSnapshots = State(initialValue: branchSnapshotCache.snapshots(for: workplace.id))
-        self.repositoryInfoService = RepositoryInfoService(gitService: gitService)
+        self.repositoryInfoService = repositoryInfoService ?? RepositoryInfoService(gitService: gitService)
     }
 
     var body: some View {
@@ -324,6 +327,9 @@ struct WorkplaceDetailView: View {
         // 被消费,loadBranches 会被守卫跳过且不再有第二次 token 变化(故观察镜像,避免每帧多构造 presentationState)。
         .onChange(of: mirroredIsActionLocked) { _, locked in
             guard locked == false else { return }
+            // branchRefreshToken 变化通常已单独触发一次加载;这里只在没有在途任务时兜底,
+            // 否则同一次提交里的两个 onChange 会把全量分支扫描排队跑两轮。
+            guard branchRefreshTask == nil else { return }
             scheduleBranchSnapshotRefresh()
         }
         .onDisappear {
@@ -534,12 +540,19 @@ struct WorkplaceDetailView: View {
     private func deleteToolbarItem(_ state: WorkplaceDetailPresentationState) -> some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
             Button(role: .destructive) {
-                // 目录探测收敛到触发时刻,每次点击只 stat 一次,body 路径零 IO。
-                deleteConfirmation = WorkplaceDeleteConfirmationState(
-                    workplace: workplace,
-                    directoryPath: existingDirectoryPath(workplace.path)
-                )
-                showingDeleteConfirmation = true
+                // 目录探测收敛到触发时刻且移出主线程:网盘/外置盘单次 stat 可阻塞数秒。
+                let path = workplace.path
+                let workplace = workplace
+                Task { @MainActor in
+                    let directoryPath = await Task.detached(priority: .userInitiated) {
+                        existingDirectoryPath(path)
+                    }.value
+                    deleteConfirmation = WorkplaceDeleteConfirmationState(
+                        workplace: workplace,
+                        directoryPath: directoryPath
+                    )
+                    showingDeleteConfirmation = true
+                }
             } label: {
                 Image(systemName: "trash")
             }

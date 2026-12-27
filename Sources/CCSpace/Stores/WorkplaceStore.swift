@@ -84,6 +84,9 @@ final class WorkplaceStore: ObservableObject {
         // 抢救出的子集必须立即回写(preserveCorruptFile 已把原文件改名拿走):只留内存而本会话再无写盘时文件
         // 保持缺失,下次启动直接返回空列表、didRecoverFromCorruptFile 也是 false,用户看不到任何异常提示。
         var salvagedSubsetNeedsRewrite = false
+        // 完全不可解析时也要在保全原文件后落一份空/默认文件:否则用户本次启动看到过损坏提示,
+        // 关闭应用后再无写盘,下次启动读不到文件 → didRecoverFromCorruptFile=false,提示与 .corrupt- 线索一起消失。
+        var needsDefaultRewrite = false
         do {
             self.workplaces = WorkplaceStore.deduplicatedWorkplaces(
                 try fileStore.loadIfPresent([Workplace].self, from: "workplaces.json", default: [])
@@ -102,6 +105,7 @@ final class WorkplaceStore: ObservableObject {
                 salvagedSubsetNeedsRewrite = true
             } else {
                 self.workplaces = []
+                needsDefaultRewrite = true
             }
             fileStore.preserveCorruptFile(named: "workplaces.json")
         }
@@ -121,12 +125,13 @@ final class WorkplaceStore: ObservableObject {
                 salvagedSubsetNeedsRewrite = true
             } else {
                 self.syncStates = []
+                needsDefaultRewrite = true
             }
             fileStore.preserveCorruptFile(named: "sync-states.json")
         }
         // 抢救出的子集立即回写(两份文档一次原子提交,保持跨文件一致)。
         // 失败只留痕:init 不该因写盘失败让 App 起不来,数据仍可从 .corrupt- 副本取回。
-        if salvagedSubsetNeedsRewrite {
+        if salvagedSubsetNeedsRewrite || needsDefaultRewrite {
             do {
                 try persist(workplaces: workplaces, syncStates: syncStates)
             } catch {
@@ -166,14 +171,23 @@ final class WorkplaceStore: ObservableObject {
         // 不用 uniqueKeysWithValues:混入重复组合键就 precondition trap(启动 .task 每次必跑,用户无自救);
         // 循环构建、重复键后者覆盖前者即可。
         var reconciledFlagsById = [String: Bool](minimumCapacity: snapshot.count)
+        var baselineById: [String: (localPath: String, status: SyncStatus)] = [:]
         for (state, existsFlag) in zip(snapshot, exists) {
             reconciledFlagsById[state.id] = existsFlag
+            baselineById[state.id] = (state.localPath, state.status)
         }
 
         var updated = syncStates
         var correctedCount = 0
         for index in updated.indices {
             guard let reconciled = reconciledFlagsById[updated[index].id] else { continue }
+            // 探测挂起期间行可能被改名（localPath 变了）或进入别的在途操作：
+            // 旧路径的存在性结论不能写到新路径/瞬态行上，否则会把健康仓库标成缺失。
+            guard let baseline = baselineById[updated[index].id],
+                  updated[index].localPath == baseline.localPath,
+                  updated[index].status == baseline.status,
+                  Self.isTransientSyncStatus(updated[index].status) == false
+            else { continue }
             guard updated[index].hasLocalDirectory != reconciled else { continue }
             updated[index].hasLocalDirectory = reconciled
             correctedCount += 1
@@ -344,7 +358,8 @@ final class WorkplaceStore: ObservableObject {
         name: String,
         rootPath: String,
         selectedRepositories: [RepositoryConfig],
-        branch: String? = nil
+        branch: String? = nil,
+        knownTargetExistsOnDisk: Bool? = nil
     ) throws -> Workplace
     {
         let trimmedRootPath = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -361,7 +376,10 @@ final class WorkplaceStore: ObservableObject {
         guard workplaces.contains(where: { Self.normalizedPath($0.path) == normalizedNewPath }) == false else {
             throw WorkplaceStoreError.duplicatePath
         }
-        guard FileManager.default.fileExists(atPath: path) == false else {
+        // 存在性探测可由调用方(创建工作区流程)在后台/持锁后完成再传入,避免在 @MainActor 上同步 stat
+        // 网盘/外置盘根目录;未传时保持同步探测以兼容直接调用。
+        let targetExistsOnDisk = knownTargetExistsOnDisk ?? FileManager.default.fileExists(atPath: path)
+        guard targetExistsOnDisk == false else {
             throw WorkplaceStoreError.pathAlreadyExistsOnDisk
         }
 
@@ -547,7 +565,17 @@ final class WorkplaceStore: ObservableObject {
         persistSyncStates(updatedSyncStates)
     }
 
-    func applyWorkplaceEdit(_ workplace: Workplace, syncStates newStates: [RepositorySyncState]) throws {
+    /// - Parameters:
+    ///   - validRepositoryIDs: 当前仓库池的 id 集合。传入时 `selectedRepositoryIDs` 会被过滤到该集合,
+    ///     防止编辑入口快照里已被并发删除的仓库 id 被写回形成悬空引用。
+    ///   - replacedRepositoryIDs: 本次编辑真正拥有的仓库状态行集合。传入时只替换这些行,
+    ///     期间其它路径(磁盘刷新/导入)新增的 sync state 行不会被整组覆盖丢掉。
+    func applyWorkplaceEdit(
+        _ workplace: Workplace,
+        syncStates newStates: [RepositorySyncState],
+        validRepositoryIDs: Set<UUID>? = nil,
+        replacedRepositoryIDs: Set<UUID>? = nil
+    ) throws {
         // 记录找不到不能静默 return:编辑流程(改名/移动/克隆/切分支)已经在磁盘上
         // 做完实际工作,若此处吞掉,所有成果与记录脱节且用户看到"保存成功"。
         guard let index = workplaces.firstIndex(where: { $0.id == workplace.id }) else {
@@ -563,6 +591,10 @@ final class WorkplaceStore: ObservableObject {
         sanitizedWorkplace.isArchived = current.isArchived
         sanitizedWorkplace.pinnedRepositoryIDs = current.pinnedRepositoryIDs
         sanitizedWorkplace.createdAt = current.createdAt
+        if let validRepositoryIDs {
+            sanitizedWorkplace.selectedRepositoryIDs = sanitizedWorkplace.selectedRepositoryIDs
+                .filter { validRepositoryIDs.contains($0) }
+        }
         // 置顶清单按本轮最终勾选收敛:编辑可能摘除了某个仓库,指向它的 id 要跟着摘掉。
         sanitizedWorkplace.pinnedRepositoryIDs = Self.sanitizedPinnedIDs(
             sanitizedWorkplace.pinnedRepositoryIDs,
@@ -570,7 +602,14 @@ final class WorkplaceStore: ObservableObject {
         )
         sanitizedWorkplace.updatedAt = .now
         updatedWorkplaces[index] = sanitizedWorkplace
-        var updatedSyncStates = syncStates.filter { $0.workplaceID != workplace.id }
+        var updatedSyncStates: [RepositorySyncState]
+        if let replacedRepositoryIDs {
+            updatedSyncStates = syncStates.filter { state in
+                state.workplaceID != workplace.id || replacedRepositoryIDs.contains(state.repositoryID) == false
+            }
+        } else {
+            updatedSyncStates = syncStates.filter { $0.workplaceID != workplace.id }
+        }
         updatedSyncStates.append(contentsOf: newStates)
 
         try persist(workplaces: updatedWorkplaces, syncStates: updatedSyncStates)
@@ -599,6 +638,9 @@ final class WorkplaceStore: ObservableObject {
             updatedSyncStates.append(state)
             indexLookup[key] = updatedSyncStates.count - 1
         }
+        // 无实际变化不落盘:原样重发的预标也会重排防抖写、清零 flushRetryCount,
+        // 磁盘满时会不断把重试预算归零。
+        guard updatedSyncStates != syncStates else { return }
         persistSyncStates(updatedSyncStates)
     }
 
@@ -610,6 +652,8 @@ final class WorkplaceStore: ObservableObject {
             repositoryIDs.contains(updatedSyncStates[index].repositoryID)
         {
             if updatedSyncStates[index].status != status {
+                // 编辑等显式操作允许覆盖其它瞬态(它拥有该行本轮状态);反向覆盖由
+                // RepositorySyncState.merging 的"外来瞬态不抢状态"兜住。
                 updatedSyncStates[index].status = status
                 changed = true
             }
@@ -658,6 +702,9 @@ final class WorkplaceStore: ObservableObject {
                     var updated = state
                     updated.status = .success
                     updated.lastError = nil
+                    // 目录已确认存在:不同步置 true 会让详情页所有本地动作继续按"仓库尚未克隆"禁用,
+                    // 状态显示成功但按钮不可用,直到下一轮磁盘刷新。
+                    updated.hasLocalDirectory = true
                     return updated
                 }
             guard cleared.isEmpty == false else { return }
@@ -675,12 +722,21 @@ final class WorkplaceStore: ObservableObject {
         var updatedSyncStates = syncStates
 
         for i in updatedWorkplaces.indices {
+            var workplaceChanged = false
             if updatedWorkplaces[i].selectedRepositoryIDs.contains(repositoryID) {
                 updatedWorkplaces[i].selectedRepositoryIDs.removeAll { $0 == repositoryID }
-                updatedWorkplaces[i].pinnedRepositoryIDs = Self.sanitizedPinnedIDs(
-                    updatedWorkplaces[i].pinnedRepositoryIDs,
-                    against: updatedWorkplaces[i].selectedRepositoryIDs
-                )
+                workplaceChanged = true
+            }
+            // 即便目标仓库只在 pinnedRepositoryIDs 里(手改/旧数据),也要摘掉悬空引用。
+            let sanitizedPinned = Self.sanitizedPinnedIDs(
+                updatedWorkplaces[i].pinnedRepositoryIDs,
+                against: updatedWorkplaces[i].selectedRepositoryIDs
+            )
+            if sanitizedPinned != updatedWorkplaces[i].pinnedRepositoryIDs {
+                updatedWorkplaces[i].pinnedRepositoryIDs = sanitizedPinned
+                workplaceChanged = true
+            }
+            if workplaceChanged {
                 updatedWorkplaces[i].updatedAt = .now
                 changed = true
             }

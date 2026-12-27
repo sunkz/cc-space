@@ -31,6 +31,8 @@ enum WorkplaceEditServiceError: LocalizedError {
     case branchRollbackFailed(branch: String, reason: String)
     /// 改名被嵌套工作区挡住:整棵树会被移走,子工作区的路径不会随之重映射。
     case nestedWorkplaceBlocksRename(nestedName: String)
+    /// 回滚未能完整还原(暂存目录/改名/分支),需把具体现场告诉用户。
+    case rollbackIncomplete(detail: String)
 
     var errorDescription: String? {
         switch self {
@@ -40,6 +42,8 @@ enum WorkplaceEditServiceError: LocalizedError {
             return "回滚分支切换失败（\(reason)）。仓库可能仍停在编辑过程中的分支：\(branch)"
         case let .nestedWorkplaceBlocksRename(nestedName):
             return "该工作区目录内还有子工作区「\(nestedName)」。改名会整体移动目录，子工作区记录的本地路径不会自动跟随，会导致其状态丢失；请先修改或删除子工作区后再改名"
+        case let .rollbackIncomplete(detail):
+            return "保存失败后自动回滚未完整完成：\(detail)。请检查本地目录后再重试"
         }
     }
 }
@@ -112,10 +116,13 @@ struct WorkplaceEditService {
 
         // 改名会移走整棵 oldPath:树内若住着其它工作区,其 localPath 不会随移动重映射,磁盘刷新会按
         // "目录缺失"整条删掉子工作区(不可恢复)——触碰磁盘前先 fail-closed。containment 用大小写归一路径。
+        // 大小写敏感卷上 `Foo`→`foo` 是真实的不同目录(会移走整棵树),所以不能因为"忽略大小写后相同"就跳过检查。
         let renamed = newPath != oldPath
         let pathsDifferIgnoringCase =
             normalizedNewPath.lowercased() != normalizedOldPath.lowercased()
-        if renamed, pathsDifferIgnoringCase, let nested = workplaceStore.workplaces.first(where: { candidate in
+        let needsNestedCheck =
+            renamed && (pathsDifferIgnoringCase || LocalPathSafety.volumeSupportsCaseSensitiveNames(atPath: oldPath))
+        if needsNestedCheck, let nested = workplaceStore.workplaces.first(where: { candidate in
             candidate.id != workplaceID
                 && LocalPathSafety.isWithinDirectory(candidate.path, rootPath: oldPath)
         }) {
@@ -177,6 +184,16 @@ struct WorkplaceEditService {
                     newWorkplacePath: newPath
                 )
             }
+            // 目录已经移动成功:立刻把新 path 与重映射后的状态落盘。
+            // 之后还有暂存移出、切分支、克隆等数分钟步骤,若期间崩溃/被强杀而记录仍指向 oldPath,
+            // 下次启动磁盘刷新会认为 oldPath 缺失并永久删除工作区记录与 sync states。
+            // 最终成功时下方会再按最终勾选/分支状态覆盖一次;失败回滚时 catch 会恢复入口快照。
+            try workplaceStore.applyWorkplaceEdit(
+                updatedWorkplace,
+                syncStates: updatedStates,
+                validRepositoryIDs: liveRepositoryIDs,
+                replacedRepositoryIDs: Set(originalStates.map(\.repositoryID))
+            )
             let removedStates = updatedStates.filter { removedRepositoryIDs.contains($0.repositoryID) }
             var retainedStates = updatedStates.filter { nextSelectedIDs.contains($0.repositoryID) }
             let removalProgressTracker =
@@ -201,7 +218,8 @@ struct WorkplaceEditService {
                     try await RepositoryOperationLock.shared.withLock(path: state.localPath) {
                         try await stageLocalItemForRemovalIfExists(
                             at: state.localPath,
-                            stagingRoot: removalStagingRoot.path
+                            stagingRoot: removalStagingRoot.path,
+                            containmentRoot: newPath
                         )
                     }
                 }
@@ -327,7 +345,12 @@ struct WorkplaceEditService {
                 return merged
             }
 
-            try workplaceStore.applyWorkplaceEdit(updatedWorkplace, syncStates: mergedStates)
+            try workplaceStore.applyWorkplaceEdit(
+                updatedWorkplace,
+                syncStates: mergedStates,
+                validRepositoryIDs: liveRepositoryIDs,
+                replacedRepositoryIDs: Set(originalStates.map(\.repositoryID)).union(addedRepositoryIDs)
+            )
             // 暂存根目录里可能装着多棵被移出的仓库树,递归删除必须移出主线程。
             await Self.removeItemOffMainThread(
                 syncCoordinator.fileSystemService,
@@ -336,7 +359,7 @@ struct WorkplaceEditService {
         } catch {
             // 取消/失败回滚:只删除"克隆已启动"的目录;预期清单继续用于罩锁路径。
             let startedClonePaths = await startedClonePathsBox.snapshot()
-            await performEditRollback(
+            let rollbackFailure = await performEditRollback(
                 renamed: renamed,
                 oldPath: oldPath,
                 newPath: newPath,
@@ -346,20 +369,37 @@ struct WorkplaceEditService {
                 stagedRemovals: stagedRemovals,
                 removalStagingRoot: removalStagingRoot
             )
-            // 状态回滚用入口快照原样恢复;记录若已在 await 窗口内被并发删除,不得补写孤儿行,只留痕。
+            // 记录与状态回滚用入口快照原样恢复;记录若已在 await 窗口内被并发删除,不得补写孤儿行,只留痕。
             if workplaceStore.workplaces.contains(where: { $0.id == workplaceID }) {
-                workplaceStore.replaceSyncStates(originalStates, for: workplaceID)
+                // 改名成功后已提前落盘过新 path/新状态,回滚必须把记录本身也还原到 oldPath。
+                do {
+                    try workplaceStore.applyWorkplaceEdit(
+                        originalWorkplace,
+                        syncStates: originalStates,
+                        replacedRepositoryIDs: Set(originalStates.map(\.repositoryID))
+                    )
+                } catch {
+                    editServiceLog.error(
+                        "event=edit_workplace_record_rollback_failed reason=\(error.localizedDescription, privacy: .public)"
+                    )
+                }
             } else {
                 editServiceLog.error(
                     "event=edit_state_rollback_skipped reason=workplace_record_missing workplace_id=\(workplaceID)"
                 )
             }
+            // 回滚没能把暂存目录/改名/分支还原时,不能只把原始错误抛给用户就结束——
+            // 用户的本地仓库可能已被挪到临时目录,必须给出可手工取回的现场。
+            if let rollbackFailure {
+                throw WorkplaceEditServiceError.rollbackIncomplete(detail: rollbackFailure)
+            }
             throw error
         }
     }
 
-    /// 回滚同样必须持锁:等锁的 pull/push 若趁回滚移动目录/切分支时插入,会对同一工作树交错写;
-    /// 锁获取本身被取消时降级为无锁尽力回滚(原始错误往往就来自取消,回滚不能再等待)。
+    /// 回滚同样必须持锁:等锁的 pull/push 若趁回滚移动目录/切分支时插入,会对同一工作树交错写。
+    /// 原始错误往往就是取消,普通 `acquire` 会因 `Task.checkCancellation()` 立即失败并退化成无锁回滚,
+    /// 这里用忽略取消的获取方式,保证回滚始终在锁内执行。返回值非 nil 表示回滚未完整完成,需要告知用户。
     private func performEditRollback(
         renamed: Bool,
         oldPath: String,
@@ -369,7 +409,7 @@ struct WorkplaceEditService {
         branchRollbacks: [WorkplaceEditBranchRollback],
         stagedRemovals: [(originalPath: String, stagedPath: String)],
         removalStagingRoot: URL
-    ) async {
+    ) async -> String? {
         let lock = RepositoryOperationLock.shared
         var rollbackLockPaths = [oldPath, newPath]
         rollbackLockPaths += cloneTargetPaths
@@ -386,18 +426,14 @@ struct WorkplaceEditService {
             ]
         }
         var rollbackLocksAcquired: [String] = []
+        /// 回滚过程中第一次未完成的还原动作,回传给调用方展示。
+        var rollbackFailure: String?
         // 必须与 withLockPaths 同一排序(RepositoryOperationLock.canonicalLockOrder):按原始路径
         // 排序与按 canonical key 排序可能不一致(symlink 别名/大小写),顺序反转会造成环形等待死锁。
         let rollbackLockKeys = RepositoryOperationLock.canonicalLockOrder(rollbackLockPaths)
         for key in rollbackLockKeys {
-            do {
-                try await lock.acquire(path: key)
-                rollbackLocksAcquired.append(key)
-            } catch {
-                // 等待中被取消:放弃继续收集,带已拿到的锁开始回滚。
-                editServiceLog.error("event=rollback_lock_acquire_stopped reason=\(error.localizedDescription)")
-                break
-            }
+            await lock.acquireIgnoringCancellation(path: key)
+            rollbackLocksAcquired.append(key)
         }
         // 锁按序显式释放:本函数所有失败路径都在内部 catch,不会中途 throw(defer 里只能 fire-and-forget)。
         do {
@@ -414,6 +450,7 @@ struct WorkplaceEditService {
                 try await Self.moveItemOffMainThread(fromPath: newPath, toPath: oldPath)
             } catch {
                 renameRolledBack = false
+                rollbackFailure = "目录改名回滚失败，目录仍可能位于 \(newPath)（\(error.localizedDescription)）"
                 editServiceLog.fault("event=rollback_rename_failed reason=\(error.localizedDescription)")
             }
             if renameRolledBack {
@@ -440,11 +477,13 @@ struct WorkplaceEditService {
                 do {
                     try await restoreCheckedOutBranches(rollbackBranches)
                 } catch {
+                    if rollbackFailure == nil { rollbackFailure = "分支回滚失败：\(error.localizedDescription)" }
                     editServiceLog.error("event=rollback_branch_restore_failed reason=\(error.localizedDescription)")
                 }
                 do {
                     try await restoreStagedItems(rollbackStagedRemovals)
                 } catch {
+                    if rollbackFailure == nil { rollbackFailure = "\(error.localizedDescription)" }
                     editServiceLog.error("event=rollback_restore_failed reason=\(error.localizedDescription)")
                     stagedItemsRestored = false
                 }
@@ -458,11 +497,13 @@ struct WorkplaceEditService {
             do {
                 try await restoreCheckedOutBranches(branchRollbacks)
             } catch {
+                if rollbackFailure == nil { rollbackFailure = "分支回滚失败：\(error.localizedDescription)" }
                 editServiceLog.error("event=rollback_branch_restore_failed reason=\(error.localizedDescription)")
             }
             do {
                 try await restoreStagedItems(stagedRemovals)
             } catch {
+                if rollbackFailure == nil { rollbackFailure = "\(error.localizedDescription)" }
                 editServiceLog.error("event=rollback_restore_failed reason=\(error.localizedDescription)")
                 stagedItemsRestored = false
             }
@@ -474,11 +515,15 @@ struct WorkplaceEditService {
             )
         } else {
             // 还原不完整:保留暂存目录供用户手工取回。
+            if rollbackFailure == nil {
+                rollbackFailure = "有仓库目录未能还原，文件仍保留在暂存目录：\(removalStagingRoot.path)"
+            }
             editServiceLog.error("event=rollback_incomplete staging_root_preserved path=\(removalStagingRoot.path, privacy: .private)")
         }
         for path in rollbackLocksAcquired.reversed() {
             await lock.release(path: path)
         }
+        return rollbackFailure
     }
 
     private func updatedSyncStatePath(
@@ -520,9 +565,14 @@ struct WorkplaceEditService {
 
     private func stageLocalItemForRemovalIfExists(
         at path: String,
-        stagingRoot: String
+        stagingRoot: String,
+        containmentRoot: String
     ) async throws -> String? {
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        // 存在性探测与后续跨卷 move 都可能落在网盘/外置盘上,探测移出主线程。
+        let exists = await Task.detached(priority: .userInitiated) {
+            FileManager.default.fileExists(atPath: path)
+        }.value
+        guard exists else { return nil }
 
         let stagingDirectory = URL(fileURLWithPath: stagingRoot)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -535,6 +585,8 @@ struct WorkplaceEditService {
         let stagedPath = stagingDirectory
             .appendingPathComponent(URL(fileURLWithPath: path).lastPathComponent)
             .path
+        // 破坏性移动前紧邻复检(TOCTOU):等目录锁/探测期间路径可能被替换成符号链接。
+        try LocalPathSafety.validateStrictlyContainedPath(path, within: containmentRoot)
         // 移出到 temp 常常是跨卷移动(退化为复制+删除),耗时可达数分钟,移出主线程。
         try await Self.moveItemOffMainThread(fromPath: path, toPath: stagedPath)
         return stagedPath

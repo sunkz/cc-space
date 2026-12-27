@@ -1353,7 +1353,12 @@ final class WorkplaceStoreTests: XCTestCase {
             contents.contains { $0.hasPrefix("workplaces.json.corrupt-") },
             "损坏的 workplaces.json 应被改名为 .corrupt-<时间戳> 保全"
         )
-        XCTAssertFalse(contents.contains("workplaces.json"), "原损坏文件应已被改名,不再留在原位")
+        // 原损坏文件必须被改名保全,同时回写一份空/默认文件:否则本次会话无后续写盘时,
+        // 下次启动读不到文件,损坏提示与 .corrupt- 线索会一起消失。
+        XCTAssertTrue(contents.contains("workplaces.json"), "保全区损坏文件后应回写一份空的工作区文件")
+        let reloaded = try JSONFileStore(rootDirectory: root)
+            .loadIfPresent([Workplace].self, from: "workplaces.json", default: [])
+        XCTAssertTrue(reloaded.isEmpty)
     }
 
     // MARK: - 磁盘刷新对进行中长操作的豁免(P0 竞态回归锁)

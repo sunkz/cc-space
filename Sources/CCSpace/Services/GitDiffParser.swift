@@ -269,10 +269,14 @@ enum GitDiffParser {
         guard let arrowRange = raw.range(of: " => ") else { return raw }
         let beforeArrow = raw[raw.startIndex..<arrowRange.lowerBound]
         let afterArrow = raw[arrowRange.upperBound...]
-        if let braceIndex = beforeArrow.lastIndex(of: "{"), afterArrow.hasSuffix("}") {
+        if let braceIndex = beforeArrow.lastIndex(of: "{"), let closeBrace = afterArrow.lastIndex(of: "}") {
+            // 三种压缩形态统一按"前缀 + 新段 + 后缀"拼接:
+            // `old => new`(无花括号不走这里)、`src/{old => new}/file`(后缀在 `}` 之后)、
+            // `{old => new}`(前缀/后缀都为空)。
             let prefix = String(raw[raw.startIndex..<braceIndex])
-            let newSegment = String(afterArrow.dropLast())
-            return decodeCQuotedPath(prefix) + decodeCQuotedPath(newSegment)
+            let newSegment = String(afterArrow[..<closeBrace])
+            let suffix = String(afterArrow[afterArrow.index(after: closeBrace)...])
+            return decodeCQuotedPath(prefix) + decodeCQuotedPath(newSegment) + decodeCQuotedPath(suffix)
         }
         return decodeCQuotedPath(String(afterArrow))
     }

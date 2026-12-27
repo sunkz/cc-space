@@ -187,7 +187,9 @@ if ! git -C "$ROOT_DIR" push origin HEAD; then
   # 推送报错不等于远端无变更(服务端已接受但响应丢失等):
   # 远端分支若已包含发布提交,回滚反而会让下次 push 变 non-FF 被拒。
   branch="$(git -C "$ROOT_DIR" branch --show-current)"
-  remote_head="$(git -C "$ROOT_DIR" ls-remote origin "refs/heads/${branch}" 2>/dev/null | awk 'NR==1{print $1}')"
+  # ls-remote 与 push 同网络,失败时绝不能因 set -e 直接退出:那样会跳过下面的本地 tag/提交回滚,
+  # 下次发布撞"tag 已存在"。失败按"远端无该提交"处理,继续走回滚分支。
+  remote_head="$(git -C "$ROOT_DIR" ls-remote origin "refs/heads/${branch}" 2>/dev/null | awk 'NR==1{print $1}' || true)"
   if [[ -n "$remote_head" && "$remote_head" == "$(git -C "$ROOT_DIR" rev-parse HEAD)" ]]; then
     echo "错误: 推送报错但远端分支已包含发布提交(疑似服务端已接受)。tag 未推送,不回滚;可直接重试: git -C $ROOT_DIR push origin $TAG_NAME" >&2
     exit 1

@@ -96,9 +96,18 @@ extension RepositorySyncState {
         } else {
             convergesTransient = false
         }
+        // 最新行上挂着**别的**操作的瞬态时不改写状态,只合并本操作真正变化的其它字段:
+        // 否则先结束的一方会把另一方的 .pulling/.switching 提前抹成终态,磁盘刷新的在途豁免随之失效。
+        let latestIsForeignTransient: Bool
+        switch latest.status {
+        case .cloning, .pulling, .switching, .removing:
+            latestIsForeignTransient = latest.status != premarkedTransient
+        case .idle, .success, .failed:
+            latestIsForeignTransient = false
+        }
         guard hasOwnChanges || convergesTransient else { return nil }
         var merged = latest
-        if changesStatus || convergesTransient { merged.status = updated.status }
+        if (changesStatus || convergesTransient), latestIsForeignTransient == false { merged.status = updated.status }
         if changesError { merged.lastError = updated.lastError }
         if changesSyncedAt { merged.lastSyncedAt = updated.lastSyncedAt }
         if changesHasLocalDirectory { merged.hasLocalDirectory = updated.hasLocalDirectory }

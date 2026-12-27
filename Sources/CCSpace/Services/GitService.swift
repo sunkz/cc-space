@@ -1165,7 +1165,7 @@ struct GitService: GitServicing {
             upstreamOutput = try await runGitOutput(arguments: [
                 "-C", directory,
                 "for-each-ref",
-                "--format=%(upstream:short)",
+                "--format=%(upstream)",
                 "refs/heads/\(branch)",
             ])
         } catch is CancellationError {
@@ -1178,15 +1178,20 @@ struct GitService: GitServicing {
                 errorMessage: UserFacingError.message(for: error)
             )
         }
-        let upstream = upstreamOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard upstream.isEmpty == false else {
+        let upstreamRef = upstreamOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard upstreamRef.isEmpty == false else {
+            return GitBranchPullOutcome(branch: branch, status: .skippedNoUpstream, errorMessage: nil)
+        }
+        // 只处理远端跟踪上游。本地上游(`branch.x.remote = .`)的 `%(upstream)` 是 refs/heads/xx,
+        // 之前硬拼 `refs/remotes/refs/heads/xx` 每个周期都会 merge-base 128 报失败。
+        guard upstreamRef.hasPrefix("refs/remotes/") else {
             return GitBranchPullOutcome(branch: branch, status: .skippedNoUpstream, errorMessage: nil)
         }
 
         // merge-base --is-ancestor: exit 0 = 是祖先, exit 1 = 不是, 其他 = 错误
         // runRawGit 会把取消原样抛出,由任务组传播。
         let isAncestorResult = try await runRawGit(
-            arguments: ["-C", directory, "merge-base", "--is-ancestor", "refs/heads/\(branch)", "refs/remotes/\(upstream)"]
+            arguments: ["-C", directory, "merge-base", "--is-ancestor", "refs/heads/\(branch)", upstreamRef]
         )
         switch isAncestorResult {
         case .exited(0):
@@ -1196,7 +1201,7 @@ struct GitService: GitServicing {
                 // rev-parse 失败不能吞成空串:空 SHA 会被误判"不等"而走 fetch 路径,真实原因丢失。
                 localSHA = try await runGitOutput(arguments: ["-C", directory, "rev-parse", "refs/heads/\(branch)"])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                remoteSHA = try await runGitOutput(arguments: ["-C", directory, "rev-parse", "refs/remotes/\(upstream)"])
+                remoteSHA = try await runGitOutput(arguments: ["-C", directory, "rev-parse", upstreamRef])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             } catch is CancellationError {
                 throw CancellationError()
@@ -1216,7 +1221,7 @@ struct GitService: GitServicing {
                 try await runGit(arguments: [
                     "-C", directory,
                     "fetch", ".",
-                    "refs/remotes/\(upstream):refs/heads/\(branch)",
+                    "\(upstreamRef):refs/heads/\(branch)",
                 ])
                 return GitBranchPullOutcome(branch: branch, status: .pulled, errorMessage: nil)
             } catch is CancellationError {
@@ -1233,7 +1238,7 @@ struct GitService: GitServicing {
         case .exited(1):
             return GitBranchPullOutcome(branch: branch, status: .skippedDiverged, errorMessage: nil)
         case .exited(let code):
-            return GitBranchPullOutcome(branch: branch, status: .failed, errorMessage: "merge-base 退出码 \(code)")
+            return GitBranchPullOutcome(branch: branch, status: .failed, errorMessage: "无法判断分支快进关系（merge-base 退出码 \(code)）")
         case .crashed(let message):
             return GitBranchPullOutcome(branch: branch, status: .failed, errorMessage: message)
         }
@@ -1262,12 +1267,30 @@ struct GitService: GitServicing {
         }
 
         // 不用裸 push:它会跟随用户全局 push.default,行为随环境漂移;须显式 remote+分支。
-        // `--` 后分支名 git 优先解析为 ref(实测不受同名文件影响),且挡住 `-` 开头名进选项位。
+        // `--` 后 refspec git 优先解析为 ref(实测不受同名文件影响),且挡住 `-` 开头名进选项位。
         if let upstream = await trackingBranch(in: directory) {
+            let parts = upstream.split(separator: "/", maxSplits: 1)
             // 上游形如 `<remote>/<branch>`;异常前缀(空、以 `-` 开头会被当选项)退回 origin。
-            let prefix = upstream.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+            let prefix = parts.first.map(String.init) ?? ""
             let remote = (prefix.isEmpty || prefix.hasPrefix("-")) ? "origin" : prefix
-            try await runGit(arguments: ["-C", directory, "push", remote, "--", currentBranch], timeout: Self.networkOperationTimeout)
+            // 本地分支名与上游分支名可能不同(如 `feat-local` 跟踪 `origin/feat`)。只传本地分支名
+            // 会让 git 推到远端同名新分支 `origin/feat-local`,真正的上游未更新且无任何报错;
+            // 必须显式给出 `<本地>:<上游分支>`。本地上游(remote 为 `.`)无法推送到远端,退回 origin。
+            guard parts.count == 2, remote != "." else {
+                guard await remoteURL(in: directory) != nil else {
+                    throw gitOperationError("仓库未配置 origin 远端")
+                }
+                try await runGit(arguments: ["-C", directory, "push", "-u", "origin", "--", "refs/heads/\(currentBranch)"], timeout: Self.networkOperationTimeout)
+                return
+            }
+            let upstreamBranch = String(parts[1])
+            try await runGit(
+                arguments: [
+                    "-C", directory, "push", remote, "--",
+                    "refs/heads/\(currentBranch):refs/heads/\(upstreamBranch)",
+                ],
+                timeout: Self.networkOperationTimeout
+            )
             return
         }
 
@@ -1275,7 +1298,7 @@ struct GitService: GitServicing {
             throw gitOperationError("仓库未配置 origin 远端")
         }
 
-        try await runGit(arguments: ["-C", directory, "push", "-u", "origin", "--", currentBranch], timeout: Self.networkOperationTimeout)
+        try await runGit(arguments: ["-C", directory, "push", "-u", "origin", "--", "refs/heads/\(currentBranch)"], timeout: Self.networkOperationTimeout)
     }
 
     func stash(in directory: String) async throws {
@@ -1884,18 +1907,22 @@ struct GitService: GitServicing {
         ["-F", "-i", "--author-date-order", pattern]
     }
 
-    /// 去重后按时间倒序(同刻按哈希定序,保证全序确定、分页窗口稳定),取窗口 [skip, skip+count)。
+    /// 去重后按时间倒序;同一时刻保持 git 返回的相对顺序(用发现序号做稳定键),
+    /// 不再按哈希重排——哈希序与 git 的拓扑序不同,相同作者时间落在分页边界时会导致跨页漏项/`hasMore` 误判。
     private static func mergeCommitLogMatches(_ lists: [[GitCommitEntry]], skip: Int, count: Int) -> GitCommitLogPage {
         var seen: Set<String> = []
-        var merged: [GitCommitEntry] = []
+        var decorated: [(entry: GitCommitEntry, order: Int)] = []
+        var order = 0
         for list in lists {
             for entry in list where seen.insert(entry.hash).inserted {
-                merged.append(entry)
+                decorated.append((entry, order))
+                order += 1
             }
         }
-        merged.sort { lhs, rhs in
-            lhs.date == rhs.date ? lhs.hash < rhs.hash : lhs.date > rhs.date
+        decorated.sort { lhs, rhs in
+            lhs.entry.date == rhs.entry.date ? lhs.order < rhs.order : lhs.entry.date > rhs.entry.date
         }
+        let merged = decorated.map(\.entry)
         let window = Array(merged.dropFirst(skip).prefix(count))
         return GitCommitLogPage(commits: window, hasMore: merged.count > skip + count)
     }
@@ -2005,29 +2032,37 @@ struct GitService: GitServicing {
         var entries: [GitDiffEntry]
         do {
             // git diff HEAD 含已暂存+已跟踪改动,但 untracked 不在其中(git 固有行为)。
-            let output = try await runGitOutput(arguments: [
-                "-c", "core.quotepath=false",
-                "-C", directory, "diff", "HEAD", "--numstat", "-p", "--no-color",
+            let output = try await runGitOutput(
+                arguments: [
+                    "-c", "core.quotepath=false",
+                    "-C", directory, "diff", "HEAD", "--numstat", "-p", "--no-color",
                 // 封堵仓库自带的可执行程序:.gitattributes + 本地 diff.<driver>.textconv 实测会被 git diff 执行。
                 // 不能用 `-c diff.external=` 覆盖:空值让 git 以为外部 diff 已启用并 exec 空命令名,直接 fatal。
-                "--no-ext-diff", "--no-textconv",
-            ])
+                    "--no-ext-diff", "--no-textconv",
+                ],
+                // diff 可能极大(lockfile/minified),4 路并发时默认 64MB×2 会到数百 MB;
+                // 展示用途降到 32MB/流,超限走既有的 outputLimitExceeded 明确报错而非静默截断。
+                maxOutputBytes: 32 * 1024 * 1024
+            )
             entries = GitDiffParser.parse(output: output)
         } catch {
             // 无 commit 仓库回退为仅未暂存 diff;只在修订名解析不了时回退——
             // 超时/取消/非仓库类失败回退同样会败,却多等一个完整超时。
             guard Self.isUnresolvableRevisionError(error) else { throw error }
-            let rawOutput = try await runGitOutput(arguments: [
-                "-c", "core.quotepath=false",
-                "-C", directory, "diff", "--numstat", "-p", "--no-color",
-                "--no-ext-diff", "--no-textconv",
-            ])
+            let rawOutput = try await runGitOutput(
+                arguments: [
+                    "-c", "core.quotepath=false",
+                    "-C", directory, "diff", "--numstat", "-p", "--no-color",
+                    "--no-ext-diff", "--no-textconv",
+                ],
+                maxOutputBytes: 32 * 1024 * 1024
+            )
             entries = GitDiffParser.parse(output: rawOutput)
         }
 
         // 补 untracked:`git diff --no-index /dev/null <file>` 逐文件生成 diff,有差异时退出 1 属正常;
         // 数量上限见 untrackedDisplayLimit。
-        let untracked = await untrackedFiles(in: directory)
+        let untracked = try await untrackedFiles(in: directory)
         let trackedPaths = Set(entries.map(\.filePath))
         var pending: [(index: Int, file: String)] = []
         for (offset, file) in untracked.prefix(Self.untrackedDisplayLimit).enumerated() where trackedPaths.contains(file) == false {
@@ -2055,7 +2090,8 @@ struct GitService: GitServicing {
                                 "--no-ext-diff", "--no-textconv",
                                 "--", "/dev/null", item.file,
                             ],
-                            allowedExitCodes: [0, 1]
+                            allowedExitCodes: [0, 1],
+                            maxOutputBytes: 32 * 1024 * 1024
                         )
                         return (item.index, patch)
                     } catch is CancellationError {
@@ -2085,13 +2121,14 @@ struct GitService: GitServicing {
         return entries
     }
 
-    private func untrackedFiles(in directory: String) async -> [String] {
-        guard let output = await readGitOutput(operation: "untracked-files", arguments: [
+    private func untrackedFiles(in directory: String) async throws -> [String] {
+        // 走可抛错的 runGitOutput:取消/超时/输出超限必须如实上抛。
+        // 之前用 readGitOutput 统一折成 nil → [],会让用户取消后仍继续成功返回,
+        // 或 ls-files 超时时静默丢掉全部 untracked 改动(UI 显示"没有未跟踪文件")。
+        let output = try await runGitOutput(arguments: [
             "-c", "core.quotepath=false",
             "-C", directory, "ls-files", "--others", "--exclude-standard", "-z",
-        ]) else {
-            return []
-        }
+        ])
         // `-z` 以 NUL 分隔:文件名里可以有换行、引号、首尾空格,NUL 分隔不会像
         // 按 \n 切分那样被截断或改写,下游 --no-index diff 才能拿到真实路径。
         return output
@@ -2416,13 +2453,28 @@ struct GitService: GitServicing {
         }
     }
 
-    private func runGitOutput(arguments: [String], timeout: TimeInterval = 60) async throws -> String {
-        try await runGitOutput(arguments: arguments, allowedExitCodes: [0], timeout: timeout)
+    private func runGitOutput(
+        arguments: [String],
+        timeout: TimeInterval = 60,
+        maxOutputBytes: Int? = nil
+    ) async throws -> String {
+        try await runGitOutput(arguments: arguments, allowedExitCodes: [0], timeout: timeout, maxOutputBytes: maxOutputBytes)
     }
 
     /// 允许指定退出码的版本(用于 `git diff --no-index` 这类有差异时退出码非 0 的命令)。
-    private func runGitOutput(arguments: [String], allowedExitCodes: Set<Int32>, timeout: TimeInterval = 60) async throws -> String {
-        let result = try await runProcess(arguments: arguments, captureStdout: true, captureStderr: true, timeout: timeout)
+    private func runGitOutput(
+        arguments: [String],
+        allowedExitCodes: Set<Int32>,
+        timeout: TimeInterval = 60,
+        maxOutputBytes: Int? = nil
+    ) async throws -> String {
+        let result = try await runProcess(
+            arguments: arguments,
+            captureStdout: true,
+            captureStderr: true,
+            timeout: timeout,
+            maxOutputBytes: maxOutputBytes
+        )
         guard allowedExitCodes.contains(result.terminationStatus) else {
             let stderrMessage = GitServiceError.sanitizedStderr(
                 Self.decodedOutput(result.stderrData)
@@ -2476,14 +2528,16 @@ struct GitService: GitServicing {
         arguments: [String],
         captureStdout: Bool,
         captureStderr: Bool,
-        timeout: TimeInterval = 60
+        timeout: TimeInterval = 60,
+        maxOutputBytes: Int? = nil
     ) async throws -> GitProcessResult {
         try await GitProcessRunner().run(
             arguments: arguments,
             captureStdout: captureStdout,
             captureStderr: captureStderr,
             timeout: timeout,
-            additionalEnvironment: additionalEnvironment
+            additionalEnvironment: additionalEnvironment,
+            outputLimitBytes: maxOutputBytes ?? GitProcessRunner.defaultOutputLimitBytes
         )
     }
 

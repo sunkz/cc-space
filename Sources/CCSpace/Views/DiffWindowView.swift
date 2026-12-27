@@ -262,7 +262,8 @@ struct DiffWindowView: View {
         let generation = payloadGeneration
         discardTask = Task { @MainActor in
             // defer 复位:任务在 await 返回后才被取消(onDisappear)时,退出闭包仍能把标志归位。
-            defer { isDiscarding = false }
+            // payload 换代后旧任务不得复位新 payload 的标志,否则新任务按钮变可点、允许并发写同一仓库。
+            defer { if generation == payloadGeneration { isDiscarding = false } }
             do {
                 try await coordinator.discardFileChanges(filePath: filePath, in: directory)
                 guard !Task.isCancelled, generation == payloadGeneration else { return }
@@ -285,7 +286,7 @@ struct DiffWindowView: View {
         let message = trimmedCommitMessage
         let generation = payloadGeneration
         commitTask = Task { @MainActor in
-            defer { isCommitting = false }
+            defer { if generation == payloadGeneration { isCommitting = false } }
             do {
                 try await coordinator.commitAllChanges(message: message, in: directory)
                 // payload 已更换时不得把"提交成功"/清空输入框带到新仓库窗口。

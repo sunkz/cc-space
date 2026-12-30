@@ -218,6 +218,11 @@ protocol GitServicing: Sendable {
     func defaultBranch(in directory: String) async -> String?
     func currentBranch(in directory: String) async -> String?
     func branchStatus(in directory: String) async -> GitBranchStatusSnapshot?
+    /// 状态快照(含冲突时的进行中操作探测)。默认实现退化为 `branchStatus`;生产实现补上探测。
+    func branchStatusSnapshot(in directory: String) async -> GitBranchStatusSnapshot?
+    /// 复用调用方已取得的 status 快照执行 push(省掉 currentBranch + trackingBranch 两个进程);
+    /// 默认实现忽略快照直接走 `push(in:)`,测试替身无需实现。
+    func push(in directory: String, branchStatus: GitBranchStatusSnapshot?) async throws
     /// 本地分支名单;`nil` = 读取失败,`[]` = 确无本地分支(口径同 `remoteBranches`)。
     /// 展示方据此 stale-while-revalidate 保留上次成功名单,不得把失败渲染成空仓库。
     func branches(in directory: String) async -> [String]?
@@ -280,6 +285,12 @@ protocol GitServicing: Sendable {
 
 extension GitServicing {
     // 协议默认实现:测试替身无需实现这些方法即可编译。
+    func branchStatusSnapshot(in directory: String) async -> GitBranchStatusSnapshot? {
+        await branchStatus(in: directory)
+    }
+    func push(in directory: String, branchStatus: GitBranchStatusSnapshot?) async throws {
+        try await push(in: directory)
+    }
     func remoteTrackingBranches(in directory: String) async -> [String]? { nil }
     func diffWorkingDirectory(in directory: String) async -> [GitDiffEntry] { [] }
     func diffCommit(hash: String, in directory: String) async -> [GitDiffEntry] { [] }
@@ -439,15 +450,29 @@ struct GitCommitDetail: Equatable, Sendable {
     static func parseShow(_ output: String) -> GitCommitDetail? {
         let fields = output.components(separatedBy: "\u{01}")
         guard fields.count == 5 else { return nil }
-        let iso8601 = ISO8601DateFormatter()
-        iso8601.formatOptions = [.withInternetDateTime]
         return GitCommitDetail(
             hash: fields[0].trimmingCharacters(in: .whitespacesAndNewlines),
             authorName: fields[1].trimmingCharacters(in: .whitespacesAndNewlines),
             authorEmail: fields[2].trimmingCharacters(in: .whitespacesAndNewlines),
-            date: iso8601.date(from: fields[3].trimmingCharacters(in: .whitespacesAndNewlines)),
+            date: GitDateParsing.parseISO8601InternetDate(fields[3].trimmingCharacters(in: .whitespacesAndNewlines)),
             fullMessage: fields[4].trimmingCharacters(in: .whitespacesAndNewlines)
         )
+    }
+}
+
+/// 共享的 ISO8601 日期解析器:原先三处解析每次调用都新建 `ISO8601DateFormatter`(构造开销可观);
+/// `ISO8601DateFormatter` 配置完成后线程安全,可进程级复用。
+enum GitDateParsing {
+    /// `ISO8601DateFormatter` 未标注 Sendable,但配置完成后仅做解析、文档保证线程安全;
+    /// 与既有 `credentialPattern` 等静态表单一致性由只读使用保证。
+    private nonisolated(unsafe) static let iso8601Formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    static func parseISO8601InternetDate(_ string: String) -> Date? {
+        iso8601Formatter.date(from: string)
     }
 }
 
@@ -466,8 +491,6 @@ struct GitStashEntry: Identifiable, Equatable, Sendable {
     /// 解析 `git stash list --format=%gs\u{1F}%cI\u{1F}%H` 输出;行序即栈位置。
     static func parseList(_ output: String) -> [GitStashEntry] {
         let fieldSeparator = "\u{1F}"
-        let dateFormatter = ISO8601DateFormatter()
-        dateFormatter.formatOptions = [.withInternetDateTime]
 
         return output.components(separatedBy: .newlines).enumerated().compactMap { lineIndex, line in
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -486,7 +509,7 @@ struct GitStashEntry: Identifiable, Equatable, Sendable {
             return GitStashEntry(
                 index: lineIndex,
                 message: parts.dropLast(messageEnd).joined(separator: fieldSeparator),
-                date: dateFormatter.date(from: dateField) ?? .distantPast,
+                date: GitDateParsing.parseISO8601InternetDate(dateField) ?? .distantPast,
                 objectID: hasObjectID ? parts[parts.count - 1] : nil
             )
         }
@@ -501,25 +524,55 @@ struct GitDiffEntry: Identifiable, Equatable {
     /// 删除行数;-1 表示二进制文件。
     let deletions: Int
     let patch: String
-
     /// 只用 filePath 不够:`git diff -M` 重命名时第三列可为 `a/{old => new}`,两条目撞 id
     /// 会让 ForEach 与按 id 索引的展开状态串号;拼 patch 散列保同批次唯一。
-    var id: String { "\(filePath)#\(patch.hashValue)" }
+    /// 构造时算一次:原先计算属性让每次 body 求值都重哈希整段 patch。
+    let id: String
+    let fileName: String
+    /// 构造时从 patch 头部算出并缓存:原先计算属性每次访问都把**整段** patch 切行
+    /// (每张卡片 body 经图标/颜色各取一次),是 diff 列表最热的纯 CPU 开销之一。
+    let changeType: GitDiffChangeType
+
+    init(
+        filePath: String,
+        insertions: Int,
+        deletions: Int,
+        patch: String
+    ) {
+        self.filePath = filePath
+        self.insertions = insertions
+        self.deletions = deletions
+        self.patch = patch
+        self.id = "\(filePath)#\(patch.hashValue)"
+        self.fileName = (filePath as NSString).lastPathComponent
+        self.changeType = Self.detectChangeType(in: patch)
+    }
 
     var isBinary: Bool { insertions < 0 || deletions < 0 }
 
-    var changeType: GitDiffChangeType {
-        // `new file mode` / `deleted file mode` / `rename from` 只出现在 diff header 区域,
-        // 不应匹配文件内容中恰好包含这些词的行,因此只检查 patch 的前 5 行。
-        let headerLines = patch.components(separatedBy: .newlines).prefix(5).joined(separator: "\n")
-        if headerLines.contains("new file mode") { return .added }
-        if headerLines.contains("deleted file mode") { return .deleted }
-        if headerLines.contains("rename from") || headerLines.contains("rename to") { return .renamed }
+    /// `new file mode` / `deleted file mode` / `rename from` 只出现在 diff header 区域,
+    /// 不应匹配文件内容中恰好包含这些词的行,因此只检查 patch 的前 5 行。
+    /// 只扫描到第 5 个换行为止,不 split 整个 patch。
+    private static func detectChangeType(in patch: String) -> GitDiffChangeType {
+        var isAdded = false
+        var isDeleted = false
+        var isRenamed = false
+        var lineStart = patch.startIndex
+        var lineCount = 0
+        while lineCount < 5, lineStart < patch.endIndex {
+            let lineEnd = patch[lineStart...].firstIndex(of: "\n") ?? patch.endIndex
+            let line = patch[lineStart..<lineEnd]
+            if line.contains("new file mode") { isAdded = true }
+            if line.contains("deleted file mode") { isDeleted = true }
+            if line.contains("rename from") || line.contains("rename to") { isRenamed = true }
+            lineCount += 1
+            guard lineEnd < patch.endIndex else { break }
+            lineStart = patch.index(after: lineEnd)
+        }
+        if isAdded { return .added }
+        if isDeleted { return .deleted }
+        if isRenamed { return .renamed }
         return .modified
-    }
-
-    var fileName: String {
-        (filePath as NSString).lastPathComponent
     }
 }
 
@@ -595,6 +648,9 @@ struct GitBranchStatusSnapshot: Equatable {
     let behindCount: Int
     /// 处于未合并(冲突)状态的文件路径(仓库相对路径),来自 porcelain v2 的 `u` 行。
     let unmergedPaths: [String]
+    /// 上游分支短名(如 `origin/main`),来自 `# branch.upstream`;无上游时为 nil。
+    /// push 流程复用同一份 status 快照即可免掉额外的 `rev-parse @{upstream}` 进程。
+    let upstreamBranch: String?
     /// 进行中的可中止操作(合并/变基等)。porcelain 输出不含该信息,
     /// 由快照加载在检测到冲突后探测 git 目录标记文件填充;无冲突或未探测时为 nil。
     var interruptedOperation: GitInterruptedOperation?
@@ -611,7 +667,8 @@ struct GitBranchStatusSnapshot: Equatable {
         aheadCount: Int = 0,
         behindCount: Int = 0,
         unmergedPaths: [String] = [],
-        interruptedOperation: GitInterruptedOperation? = nil
+        interruptedOperation: GitInterruptedOperation? = nil,
+        upstreamBranch: String? = nil
     ) {
         self.currentBranch = currentBranch
         self.hasRemoteTrackingBranch = hasRemoteTrackingBranch
@@ -620,11 +677,13 @@ struct GitBranchStatusSnapshot: Equatable {
         self.behindCount = behindCount
         self.unmergedPaths = unmergedPaths
         self.interruptedOperation = interruptedOperation
+        self.upstreamBranch = upstreamBranch
     }
 
     static func parsePorcelainV2(_ output: String) -> GitBranchStatusSnapshot {
         var currentBranch: String?
         var hasRemoteTrackingBranch = false
+        var upstreamBranch: String?
         var aheadCount = 0
         var behindCount = 0
         var hasUncommittedChanges = false
@@ -653,6 +712,11 @@ struct GitBranchStatusSnapshot: Equatable {
 
             if rawLine.hasPrefix("# branch.upstream ") {
                 hasRemoteTrackingBranch = true
+                let value = String(rawLine.dropFirst("# branch.upstream ".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty == false {
+                    upstreamBranch = value
+                }
                 continue
             }
 
@@ -681,7 +745,8 @@ struct GitBranchStatusSnapshot: Equatable {
             hasUncommittedChanges: hasUncommittedChanges,
             aheadCount: aheadCount,
             behindCount: behindCount,
-            unmergedPaths: unmergedPaths
+            unmergedPaths: unmergedPaths,
+            upstreamBranch: upstreamBranch
         )
     }
 
@@ -1073,9 +1138,16 @@ struct GitService: GitServicing {
         error.stderr.lowercased().contains("reconcile divergent branches")
     }
 
+    /// 本地分支的 for-each-ref 一次扫描结果:名字、上游、指向对象与 ahead/behind 摘要。
+    /// 后续逐分支快进全部复用这份信息,不再每分支各起 git 进程。
+    private struct LocalBranchRefInfo: Sendable {
+        let name: String
+        let upstream: String
+        let objectName: String
+        let upstreamTrack: String
+    }
+
     func pullAllBranches(in directory: String) async throws -> GitPullAllBranchesOutcome {
-        try await runGit(arguments: ["-C", directory, "fetch", "origin"], timeout: Self.networkOperationTimeout)
-        RemoteDefaultBranchCache.shared.invalidateAll()
         let current = await currentBranch(in: directory)
 
         var currentBranchOutcome: GitBranchPullOutcome?
@@ -1083,9 +1155,19 @@ struct GitService: GitServicing {
 
         if let current {
             do {
+                // `pull` 自带 fetch:不再像旧实现那样先独立 `fetch origin` 再由 pull 二次 fetch(网络往返翻倍)。
                 try await pull(in: directory)
                 currentBranchOutcome = GitBranchPullOutcome(branch: current, status: .pulled, errorMessage: nil)
             } catch let e as GitServiceError {
+                // 旧实现先独立 `fetch origin`、失败即整轮抛错。现由 pull 一并完成,失败可能是拉取前的
+                // fetch/网络失败(须保持"抛错"口径),也可能是合并/变基失败(记入 primaryError 继续处理其它分支)。
+                // 仅错误路径补一次 fetch 复核以区分两种语义。
+                do {
+                    try await runGit(arguments: ["-C", directory, "fetch", "origin"], timeout: Self.networkOperationTimeout)
+                    RemoteDefaultBranchCache.shared.invalidateAll()
+                } catch {
+                    throw error
+                }
                 // per-branch 的 errorMessage 会被 Views 直接拼成「<branch> 失败：<msg>」,
                 // 必须和 primaryError 一样走 UserFacingError,否则英文原文原样进 UI。
                 currentBranchOutcome = GitBranchPullOutcome(
@@ -1095,14 +1177,20 @@ struct GitService: GitServicing {
                 )
                 primaryError = e
             }
+        } else {
+            // detached HEAD:没有 pull 替我们 fetch,自行拉一次。
+            try await runGit(arguments: ["-C", directory, "fetch", "origin"], timeout: Self.networkOperationTimeout)
+            RemoteDefaultBranchCache.shared.invalidateAll()
         }
 
         let allBranchesOutput: String
         do {
+            // 一次 for-each-ref 取全部分支的名字/上游/对象/SHA 摘要;旧实现逐分支再跑
+            // for-each-ref + merge-base + 2×rev-parse,共 4N 个进程。
             allBranchesOutput = try await runGitOutput(arguments: [
                 "-C", directory,
                 "for-each-ref",
-                "--format=%(refname:short)",
+                "--format=%(refname:short)%00%(upstream)%00%(objectname)%00%(upstream:track)",
                 "refs/heads",
             ])
         } catch {
@@ -1113,13 +1201,23 @@ struct GitService: GitServicing {
                 primaryError = error
             }
         }
-        let allBranches = allBranchesOutput
+        let allBranches: [LocalBranchRefInfo] = allBranchesOutput
             .split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .compactMap { line in
+                let fields = line.split(separator: "\u{0}", omittingEmptySubsequences: false)
+                guard fields.count >= 4 else { return nil }
+                let name = String(fields[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard name.isEmpty == false else { return nil }
+                return LocalBranchRefInfo(
+                    name: name,
+                    upstream: String(fields[1]),
+                    objectName: String(fields[2]),
+                    upstreamTrack: String(fields[3])
+                )
+            }
 
         var others: [GitBranchPullOutcome] = []
-        let otherBranches = allBranches.filter { $0 != current }
+        let otherBranches = allBranches.filter { $0.name != current }
         if !otherBranches.isEmpty {
             others = try await withThrowingTaskGroup(
                 of: GitBranchPullOutcome.self
@@ -1157,90 +1255,93 @@ struct GitService: GitServicing {
     }
 
     private func fastForwardBranchIfPossible(
-        _ branch: String,
+        _ branch: LocalBranchRefInfo,
         in directory: String
     ) async throws -> GitBranchPullOutcome {
-        let upstreamOutput: String
-        do {
-            upstreamOutput = try await runGitOutput(arguments: [
-                "-C", directory,
-                "for-each-ref",
-                "--format=%(upstream)",
-                "refs/heads/\(branch)",
-            ])
-        } catch is CancellationError {
-            // 取消不能折算成 .failed 假失败:原样上抛,让任务组整体传播取消。
-            throw CancellationError()
-        } catch {
-            return GitBranchPullOutcome(
-                branch: branch,
-                status: .failed,
-                errorMessage: UserFacingError.message(for: error)
-            )
-        }
-        let upstreamRef = upstreamOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upstreamRef = branch.upstream
         guard upstreamRef.isEmpty == false else {
-            return GitBranchPullOutcome(branch: branch, status: .skippedNoUpstream, errorMessage: nil)
+            return GitBranchPullOutcome(branch: branch.name, status: .skippedNoUpstream, errorMessage: nil)
         }
         // 只处理远端跟踪上游。本地上游(`branch.x.remote = .`)的 `%(upstream)` 是 refs/heads/xx,
         // 之前硬拼 `refs/remotes/refs/heads/xx` 每个周期都会 merge-base 128 报失败。
         guard upstreamRef.hasPrefix("refs/remotes/") else {
-            return GitBranchPullOutcome(branch: branch, status: .skippedNoUpstream, errorMessage: nil)
+            return GitBranchPullOutcome(branch: branch.name, status: .skippedNoUpstream, errorMessage: nil)
         }
 
+        // 快路径:for-each-ref 已给出 `%(upstream:track)` 的 ahead/behind 摘要(LC_ALL=C 固定英文)。
+        // - 空 = 与上游同一提交 → alreadyUpToDate
+        // - [behind N] 且无 ahead = 本地是上游祖先 → 可直接快进,无需 merge-base + rev-parse
+        // - [ahead N] / [ahead N, behind M] = 本地含上游没有的提交 → 与 is-ancestor 判 false 同口径,跳过(发散)
+        let track = branch.upstreamTrack
+        if track.isEmpty {
+            return GitBranchPullOutcome(branch: branch.name, status: .alreadyUpToDate, errorMessage: nil)
+        }
+        if track.hasPrefix("[behind ") {
+            return try await fastForwardBranchReference(branch.name, upstreamRef: upstreamRef, in: directory)
+        }
+        if track.hasPrefix("[ahead ") {
+            return GitBranchPullOutcome(branch: branch.name, status: .skippedDiverged, errorMessage: nil)
+        }
+
+        // `[gone]` 或无法识别的 track 文本:退回逐条探测,保持旧行为(含具体失败文案)。
         // merge-base --is-ancestor: exit 0 = 是祖先, exit 1 = 不是, 其他 = 错误
         // runRawGit 会把取消原样抛出,由任务组传播。
         let isAncestorResult = try await runRawGit(
-            arguments: ["-C", directory, "merge-base", "--is-ancestor", "refs/heads/\(branch)", upstreamRef]
+            arguments: ["-C", directory, "merge-base", "--is-ancestor", "refs/heads/\(branch.name)", upstreamRef]
         )
         switch isAncestorResult {
         case .exited(0):
-            let localSHA: String
             let remoteSHA: String
             do {
                 // rev-parse 失败不能吞成空串:空 SHA 会被误判"不等"而走 fetch 路径,真实原因丢失。
-                localSHA = try await runGitOutput(arguments: ["-C", directory, "rev-parse", "refs/heads/\(branch)"])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 remoteSHA = try await runGitOutput(arguments: ["-C", directory, "rev-parse", upstreamRef])
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 return GitBranchPullOutcome(
-                    branch: branch,
+                    branch: branch.name,
                     status: .failed,
                     errorMessage: UserFacingError.message(for: error)
                 )
             }
-            if !localSHA.isEmpty && localSHA == remoteSHA {
-                return GitBranchPullOutcome(branch: branch, status: .alreadyUpToDate, errorMessage: nil)
+            if branch.objectName.isEmpty == false && branch.objectName == remoteSHA {
+                return GitBranchPullOutcome(branch: branch.name, status: .alreadyUpToDate, errorMessage: nil)
             }
-            do {
-                // `fetch .` 以本地仓库为源做纯快进(不联网):非快进与他 worktree 检出分支会被 git 拒,
-                // 比 update-ref 安全——不会让其他 worktree 的文件与引用脱节。
-                try await runGit(arguments: [
-                    "-C", directory,
-                    "fetch", ".",
-                    "\(upstreamRef):refs/heads/\(branch)",
-                ])
-                return GitBranchPullOutcome(branch: branch, status: .pulled, errorMessage: nil)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as GitServiceError where Self.isWorktreeCheckedOutError(error) {
-                return GitBranchPullOutcome(branch: branch, status: .skippedCheckedOutElsewhere, errorMessage: nil)
-            } catch {
-                return GitBranchPullOutcome(
-                    branch: branch,
-                    status: .failed,
-                    errorMessage: UserFacingError.message(for: error)
-                )
-            }
+            return try await fastForwardBranchReference(branch.name, upstreamRef: upstreamRef, in: directory)
         case .exited(1):
-            return GitBranchPullOutcome(branch: branch, status: .skippedDiverged, errorMessage: nil)
+            return GitBranchPullOutcome(branch: branch.name, status: .skippedDiverged, errorMessage: nil)
         case .exited(let code):
-            return GitBranchPullOutcome(branch: branch, status: .failed, errorMessage: "无法判断分支快进关系（merge-base 退出码 \(code)）")
+            return GitBranchPullOutcome(branch: branch.name, status: .failed, errorMessage: "无法判断分支快进关系（merge-base 退出码 \(code)）")
         case .crashed(let message):
-            return GitBranchPullOutcome(branch: branch, status: .failed, errorMessage: message)
+            return GitBranchPullOutcome(branch: branch.name, status: .failed, errorMessage: message)
+        }
+    }
+
+    /// `fetch .` 以本地仓库为源做纯快进(不联网):非快进与他 worktree 检出分支会被 git 拒,
+    /// 比 update-ref 安全——不会让其他 worktree 的文件与引用脱节。
+    private func fastForwardBranchReference(
+        _ branch: String,
+        upstreamRef: String,
+        in directory: String
+    ) async throws -> GitBranchPullOutcome {
+        do {
+            try await runGit(arguments: [
+                "-C", directory,
+                "fetch", ".",
+                "\(upstreamRef):refs/heads/\(branch)",
+            ])
+            return GitBranchPullOutcome(branch: branch, status: .pulled, errorMessage: nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as GitServiceError where Self.isWorktreeCheckedOutError(error) {
+            return GitBranchPullOutcome(branch: branch, status: .skippedCheckedOutElsewhere, errorMessage: nil)
+        } catch {
+            return GitBranchPullOutcome(
+                branch: branch,
+                status: .failed,
+                errorMessage: UserFacingError.message(for: error)
+            )
         }
     }
 
@@ -1265,10 +1366,41 @@ struct GitService: GitServicing {
         guard let currentBranch = await currentBranch(in: directory) else {
             throw gitOperationError("无法识别当前分支")
         }
+        let upstream = await trackingBranch(in: directory)
+        try await pushResolved(currentBranch: currentBranch, upstream: upstream, in: directory)
+    }
 
+    /// 复用调用方已取得的 status 快照(含当前分支与上游)完成 push:
+    /// 原先 shouldPushRepository 先跑一次 status,push 再跑 branch --show-current + rev-parse @{upstream},
+    /// 每仓库 4 个进程;复用后降到 2 个(1 次 status + 1 次 push)。
+    func push(in directory: String, branchStatus: GitBranchStatusSnapshot?) async throws {
+        guard let branchStatus else {
+            try await push(in: directory)
+            return
+        }
+        guard let current = branchStatus.currentBranch else {
+            throw gitOperationError("无法识别当前分支")
+        }
+        let upstream: String?
+        if let known = branchStatus.upstreamBranch {
+            upstream = known
+        } else if branchStatus.hasRemoteTrackingBranch {
+            // 快照未带 upstream 字段(测试替身/旧解析):回退单独探测。
+            upstream = await trackingBranch(in: directory)
+        } else {
+            upstream = nil
+        }
+        try await pushResolved(currentBranch: current, upstream: upstream, in: directory)
+    }
+
+    private func pushResolved(
+        currentBranch: String,
+        upstream: String?,
+        in directory: String
+    ) async throws {
         // 不用裸 push:它会跟随用户全局 push.default,行为随环境漂移;须显式 remote+分支。
         // `--` 后 refspec git 优先解析为 ref(实测不受同名文件影响),且挡住 `-` 开头名进选项位。
-        if let upstream = await trackingBranch(in: directory) {
+        if let upstream {
             let parts = upstream.split(separator: "/", maxSplits: 1)
             // 上游形如 `<remote>/<branch>`;异常前缀(空、以 `-` 开头会被当选项)退回 origin。
             let prefix = parts.first.map(String.init) ?? ""
@@ -1554,7 +1686,10 @@ struct GitService: GitServicing {
     }
 
     func branchStatus(in directory: String) async -> GitBranchStatusSnapshot? {
+        // `--no-optional-locks` 让只读 status 不刷新/写回 index:周期轮询 × N 仓库下
+        // 可选锁会带来额外磁盘写与 index.lock 争用,还可能和用户自己的 git 操作互相阻塞。
         guard let output = await readGitOutput(operation: "branch-status", arguments: [
+            "--no-optional-locks",
             "-C", directory,
             "status",
             "--porcelain=2",
@@ -1563,6 +1698,14 @@ struct GitService: GitServicing {
             return nil
         }
         return GitBranchStatusSnapshot.parsePorcelainV2(output)
+    }
+
+    func branchStatusSnapshot(in directory: String) async -> GitBranchStatusSnapshot? {
+        guard var status = await branchStatus(in: directory) else { return nil }
+        if status.hasConflicts {
+            status.interruptedOperation = await detectInterruptedOperation(in: directory)
+        }
+        return status
     }
 
     func branches(in directory: String) async -> [String]? {
@@ -1591,6 +1734,7 @@ struct GitService: GitServicing {
 
     func branchSnapshotInfo(in directory: String) async -> BranchSnapshotInfo? {
         async let statusTask = runGitOutput(arguments: [
+            "--no-optional-locks",
             "-C", directory,
             "status",
             "--porcelain=2",
@@ -1973,8 +2117,6 @@ struct GitService: GitServicing {
     /// 其余非空行归上一条;字段用 \x1F 分隔避免与提交信息冲突。
     private static func parseCommitLog(_ output: String) -> [GitCommitEntry] {
         let fieldSeparator = "\u{1F}"
-        let dateFormatter = ISO8601DateFormatter()
-        dateFormatter.formatOptions = [.withInternetDateTime]
 
         var entries: [GitCommitEntry] = []
         var pendingMeta: (hash: String, subject: String, author: String, date: Date)?
@@ -1999,9 +2141,13 @@ struct GitService: GitServicing {
             pendingFiles = 0
         }
 
-        for line in output.components(separatedBy: .newlines) {
-            if line.contains(fieldSeparator) {
+        // 按换行切 Substring 而非 components(separatedBy: .newlines):numstat 段可能数千行,
+        // 逐行生成 String 数组是分页解析的主要纯 CPU 开销(口径同 parsePorcelainV2)。
+        let separatorChar: Character = "\u{1F}"
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            if rawLine.contains(separatorChar) {
                 flushPending()
+                let line = String(rawLine)
                 let parts = line.components(separatedBy: fieldSeparator)
                 // `>= 4`+中段回拼:提交标题可合法含 \u{1F},精确 4 段判定会整条丢弃该记录
                 // (同 GitStashEntry.parseList 口径)。
@@ -2010,13 +2156,13 @@ struct GitService: GitServicing {
                     hash: parts[0],
                     subject: parts[1..<(parts.count - 2)].joined(separator: fieldSeparator),
                     author: parts[parts.count - 2],
-                    date: dateFormatter.date(from: parts[parts.count - 1]) ?? .distantPast
+                    date: GitDateParsing.parseISO8601InternetDate(parts[parts.count - 1]) ?? .distantPast
                 )
-            } else if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-                      pendingMeta != nil {
+            } else if pendingMeta != nil,
+                      rawLine.contains(where: { $0 != " " && $0 != "\t" && $0 != "\r" }) {
                 // numstat 行:"12\t3\tpath/to/file"(二进制文件首列为 "-")
                 pendingFiles += 1
-                let cols = line.components(separatedBy: "\t")
+                let cols = rawLine.split(separator: "\t", omittingEmptySubsequences: false)
                 if cols.count >= 2 {
                     if let add = Int(cols[0]) { pendingInsertions += add }
                     if let del = Int(cols[1]) { pendingDeletions += del }
@@ -2034,6 +2180,7 @@ struct GitService: GitServicing {
             // git diff HEAD 含已暂存+已跟踪改动,但 untracked 不在其中(git 固有行为)。
             let output = try await runGitOutput(
                 arguments: [
+                    "--no-optional-locks",
                     "-c", "core.quotepath=false",
                     "-C", directory, "diff", "HEAD", "--numstat", "-p", "--no-color",
                 // 封堵仓库自带的可执行程序:.gitattributes + 本地 diff.<driver>.textconv 实测会被 git diff 执行。
@@ -2051,6 +2198,7 @@ struct GitService: GitServicing {
             guard Self.isUnresolvableRevisionError(error) else { throw error }
             let rawOutput = try await runGitOutput(
                 arguments: [
+                    "--no-optional-locks",
                     "-c", "core.quotepath=false",
                     "-C", directory, "diff", "--numstat", "-p", "--no-color",
                     "--no-ext-diff", "--no-textconv",
@@ -2085,6 +2233,7 @@ struct GitService: GitServicing {
                     do {
                         let patch = try await runGitOutput(
                             arguments: [
+                                "--no-optional-locks",
                                 "-c", "core.quotepath=false",
                                 "-C", directory, "diff", "--no-index", "--numstat", "-p", "--no-color",
                                 "--no-ext-diff", "--no-textconv",
@@ -2146,6 +2295,7 @@ struct GitService: GitServicing {
         // --numstat 仍按第一父统计,出现"文件列表有、diff 内容为空";统一按第一父取 diff 保一致(失败如实抛错)。
         let output = try await runGitOutput(
             arguments: [
+                "--no-optional-locks",
                 "-c", "core.quotepath=false",
                 "-C", directory, "show", "--first-parent", "--numstat", "-p", "--no-color",
                 "--no-ext-diff", "--no-textconv",
@@ -2188,6 +2338,7 @@ struct GitService: GitServicing {
         // `git diff` 有差异时退出码 1 属正常;`-c core.quotepath=false` 让非 ASCII 路径按 UTF-8 原样输出。
         let output = try await runGitOutput(
             arguments: [
+                "--no-optional-locks",
                 "-c", "core.quotepath=false",
                 "-C", directory, "diff", "--numstat", "-p", "--no-color", range,
                 "--no-ext-diff", "--no-textconv",

@@ -16,6 +16,10 @@ struct RootSplitView: View {
     /// 后续调度 guard 放行、并发磁盘刷新。
     @State private var refreshGeneration: UInt64 = 0
     @State private var isInFlightDiskRefreshForced = false
+    /// 最近一次磁盘刷新完成时刻:回前台触发刷新前检查最小间隔,避免切 App 抖动反复全量扫描工作区目录。
+    @State private var lastDiskRefreshCompletedAt = Date.distantPast
+    /// 回前台被动触发磁盘刷新的最小间隔(手动「刷新」force 路径不受限)。
+    private static let activationDiskRefreshMinInterval: TimeInterval = 30
     @StateObject private var appViewModel = AppViewModel()
     @StateObject private var detailActionCoordinator = WorkplaceDetailActionCoordinator()
     @StateObject private var updateChecker = UpdateChecker()
@@ -278,7 +282,12 @@ struct RootSplitView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 mirroredScenePhase = newPhase
                 if newPhase == .active {
-                    scheduleDiskRefresh()
+                    // 被动回前台刷新做最小间隔节流:磁盘刷新要遍历全部工作区/状态行并探测目录,
+                    // 在网盘/外置盘上可达秒级;30s 内刚扫完的轮次直接跳过(周期 120s 轮询照常兜底)。
+                    if Date().timeIntervalSince(lastDiskRefreshCompletedAt)
+                        >= Self.activationDiskRefreshMinInterval {
+                        scheduleDiskRefresh()
+                    }
                 } else {
                     workplaceStore.flushSyncStates()
                     settingsStore.flushSettings()
@@ -1267,6 +1276,7 @@ struct RootSplitView: View {
             if isCurrentGeneration {
                 refreshTask = nil
                 isInFlightDiskRefreshForced = false
+                lastDiskRefreshCompletedAt = Date()
                 // 反馈同样只在当前代发布:被取代的旧任务会绕过归属检查,把过期消息盖到唯一槽位上。
                 if outcome.importedRepositoryCount > 0 {
                     // 仓库是"自己冒出来"的,不给提示用户只会看到一个没配过的仓库出现在列表里。

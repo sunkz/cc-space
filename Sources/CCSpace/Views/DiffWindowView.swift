@@ -69,6 +69,9 @@ struct DiffWindowView: View {
     /// payload 代际号:WindowGroup 复用同一窗口更换 payload 时,旧仓库的进行中任务
     /// (提交/丢弃/diff 加载)不得再把结果写进新仓库的状态。
     @State private var payloadGeneration = 0
+    /// 窗口聚焦刷新的最小间隔:快速切窗不重复全量重取 diff。
+    @State private var lastFocusRefreshAt = Date.distantPast
+    private static let minFocusRefreshInterval: TimeInterval = 2
     @FocusState private var isCommitInputFocused: Bool
 
     private var isWorkingDirectorySource: Bool {
@@ -150,6 +153,9 @@ struct DiffWindowView: View {
             // 守卫只等"首载流程结束",失败同样算结束:否则首载瞬时失败后聚焦刷新就再也进不来。
             guard hasLoadedInitialData else { return }
             guard isCommitting == false, isDiscarding == false else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastFocusRefreshAt) >= Self.minFocusRefreshInterval else { return }
+            lastFocusRefreshAt = now
             load(isRefresh: true)
         }
         .onDisappear {

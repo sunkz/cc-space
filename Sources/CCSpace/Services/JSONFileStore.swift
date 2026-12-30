@@ -217,13 +217,15 @@ struct JSONFileStore: Sendable {
 
     /// 把**目录项**变更(rename/link/unlink)同步到稳定存储:rename 本身可能滞留在目录元数据缓存里,
     /// 断电后目录回到改名前形态,提交完成的收敛才失去磁盘依据。O_RDONLY(非 FREAD)才能对目录生效。
+    /// 与 `fsyncFile` 同口径刻意不用 `F_FULLFSYNC`:写盘在调用线程(多为主线程)同步执行,
+    /// 全盘刷写可达秒级,普通 fsync 已覆盖崩溃窗口(此前目录这一处漏用 F_FULLFSYNC,是主线程卡顿源)。
     static func fsyncDirectory(atPath path: String) throws {
         let descriptor = open(path, O_RDONLY)
         guard descriptor >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         defer { close(descriptor) }
-        guard fcntl(descriptor, F_FULLFSYNC) == 0 else {
+        guard fsync(descriptor) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }

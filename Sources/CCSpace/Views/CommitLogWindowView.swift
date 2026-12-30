@@ -70,6 +70,9 @@ struct CommitLogWindowView: View {
     @State private var expandAllTask: Task<Void, Never>?
     /// 搜索输入防抖:关键词过滤已下推到 git(每轮扫历史),逐键触发会排起连续查询,停手后才发一次。
     @State private var searchTask: Task<Void, Never>?
+    /// 窗口聚焦刷新的最小间隔:连续切窗/误触不重复整窗重取已加载提交页。
+    @State private var lastFocusRefreshAt = Date.distantPast
+    private static let minFocusRefreshInterval: TimeInterval = 2
     /// 当前"全部展开"批次覆盖的提交 id,取消时用于同步清加载标记。
     @State private var expandAllBatchIDs: Set<String> = []
     /// 批次令牌:每次启动新批次自增,批次回写点比对令牌,过期批次只认领标记不写状态。
@@ -195,6 +198,10 @@ struct CommitLogWindowView: View {
             // 走 .reloadLoaded 按已加载条数整窗重取;首开的 becomeKey 与 .task 首载重叠,由 hasLoadedInitialData 跳过。
             guard hasLoadedInitialData else { return }
             guard isCreatingBranch == false else { return }
+            // 节流:整窗重取会按已加载页数起 git log(--numstat),2 秒内重复聚焦只刷一次。
+            let now = Date()
+            guard now.timeIntervalSince(lastFocusRefreshAt) >= Self.minFocusRefreshInterval else { return }
+            lastFocusRefreshAt = now
             loadBranchContext()
             reloadCommits(.reloadLoaded)
         }

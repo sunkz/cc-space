@@ -32,7 +32,7 @@ struct WorkplaceRuntimeService {
             return RepositoryPullResult(successCount: 0, failedCount: 0, skippedCount: 0)
         }
 
-        let targetStates = managedStates(
+        let targetStates = await managedStates(
             in: workplace,
             repositoryID: repositoryID,
             requiresLocalDirectory: true
@@ -114,7 +114,7 @@ struct WorkplaceRuntimeService {
 
     func pushRepositories(in workplace: Workplace) async throws -> WorkplaceBatchOperationResult {
         try ensureManagedWorkplace(workplace)
-        let states = switchableStates(in: workplace)
+        let states = await switchableStates(in: workplace)
         guard states.isEmpty == false else {
             throw WorkplaceRuntimeServiceError.noLocalRepositories
         }
@@ -132,11 +132,12 @@ struct WorkplaceRuntimeService {
             }
         ) { state in
             do {
-                guard try await Self.shouldPushRepository(state, gitService: gitService) else {
+                let branchStatus = try await Self.pushBranchStatus(state, gitService: gitService)
+                guard Self.shouldPushBranch(branchStatus) else {
                     return .skipped(Self.normalizedSkippedPushState(from: state))
                 }
 
-                try await gitService.push(in: state.localPath)
+                try await gitService.push(in: state.localPath, branchStatus: branchStatus)
                 return .pushed(Self.succeededState(from: state, touchLastSyncedAt: true))
             } catch is CancellationError {
                 // git 进程做到一半被取消同样不是业务失败:不落 .failed,以免把正常取消持久化成红色错误。
@@ -174,10 +175,11 @@ struct WorkplaceRuntimeService {
         let gitService = syncCoordinator.gitService
         do {
             let pushed = try await RepositoryOperationLock.shared.withLock(path: state.localPath) { () -> Bool in
-                guard try await Self.shouldPushRepository(state, gitService: gitService) else {
+                let branchStatus = try await Self.pushBranchStatus(state, gitService: gitService)
+                guard Self.shouldPushBranch(branchStatus) else {
                     return false
                 }
-                try await gitService.push(in: state.localPath)
+                try await gitService.push(in: state.localPath, branchStatus: branchStatus)
                 return true
             }
             guard pushed else {
@@ -582,7 +584,7 @@ struct WorkplaceRuntimeService {
             throw WorkplaceRuntimeServiceError.emptyBranch
         }
 
-        let states = switchableStates(in: workplace)
+        let states = await switchableStates(in: workplace)
         guard states.isEmpty == false else {
             throw WorkplaceRuntimeServiceError.noLocalRepositories
         }
@@ -596,7 +598,7 @@ struct WorkplaceRuntimeService {
         in workplace: Workplace
     ) async throws -> WorkplaceBatchOperationResult {
         try ensureManagedWorkplace(workplace)
-        let states = switchableStates(in: workplace)
+        let states = await switchableStates(in: workplace)
         guard states.isEmpty == false else {
             throw WorkplaceRuntimeServiceError.noLocalRepositories
         }
@@ -833,34 +835,41 @@ struct WorkplaceRuntimeService {
         )
     }
 
+    /// containment 判定逐级 lstat + 解析符号链接,网盘/外置盘上单次可达数百毫秒:
+    /// 先在主线程取内存快照,筛选与判定放后台,避免整表遍历冻结 UI(口径同 `treePaths`)。
     private func managedStates(
         in workplace: Workplace,
         repositoryID: UUID? = nil,
         requiresLocalDirectory: Bool
-    ) -> [RepositorySyncState] {
-        workplaceStore.syncStates.filter { state in
+    ) async -> [RepositorySyncState] {
+        let candidates = workplaceStore.syncStates.filter { state in
             guard state.workplaceID == workplace.id else { return false }
             guard repositoryID == nil || state.repositoryID == repositoryID else { return false }
-            guard LocalPathSafety.isWithinDirectory(state.localPath, rootPath: workplace.path) else {
-                return false
-            }
             return requiresLocalDirectory == false || state.hasLocalDirectory
         }
+        guard candidates.isEmpty == false else { return [] }
+        let rootPath = workplace.path
+        return await Task.detached(priority: .userInitiated) {
+            candidates.filter { LocalPathSafety.isWithinDirectory($0.localPath, rootPath: rootPath) }
+        }.value
     }
 
-    private func switchableStates(in workplace: Workplace) -> [RepositorySyncState] {
-        managedStates(in: workplace, requiresLocalDirectory: true)
+    private func switchableStates(in workplace: Workplace) async -> [RepositorySyncState] {
+        await managedStates(in: workplace, requiresLocalDirectory: true)
     }
 
-    nonisolated private static func shouldPushRepository(
+    nonisolated private static func pushBranchStatus(
         _ state: RepositorySyncState,
         gitService: GitServicing
-    ) async throws -> Bool {
+    ) async throws -> GitBranchStatusSnapshot {
         guard let branchStatus = await gitService.branchStatus(in: state.localPath) else {
             throw WorkplaceRuntimeServiceError.unreadableGitStatus
         }
+        return branchStatus
+    }
 
-        return branchStatus.hasUnpushedCommits || branchStatus.hasRemoteTrackingBranch == false
+    nonisolated private static func shouldPushBranch(_ branchStatus: GitBranchStatusSnapshot) -> Bool {
+        branchStatus.hasUnpushedCommits || branchStatus.hasRemoteTrackingBranch == false
     }
 
     /// 终态回写(成功/失败同口径、尽力而为)按 key **增量合并**:`updated` 派生自操作前的行快照,

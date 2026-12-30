@@ -15,24 +15,17 @@ struct SidebarView: View {
     /// 相对时间文案的刷新时钟:侧栏不随详情页轮询重渲染时,「刚刚」会一直停在旧文案。
     @State private var now = Date()
     @AppStorage("SidebarView.workplaceSortMode") private var workplaceSortMode: WorkplaceSortMode = .name
+    /// 展示状态/失败集合缓存:输入未变时跳过过滤、排序与逐行重建 Set(选中态变化、30s tick 高频触发 body)。
+    @State private var presentationMemo = SidebarPresentationMemo()
 
-    private var presentationState: SidebarPresentationState {
-        SidebarPresentationState(
+    var body: some View {
+        // body 顶部各取一次沿渲染路径复用;同类输入命中 memo 直接复用上次结果。
+        let state = presentationMemo.state(
             workplaces: workplaceStore.workplaces,
             searchText: searchText,
             sortMode: workplaceSortMode
         )
-    }
-
-    private var failedWorkplaceIDs: Set<UUID> {
-        Set(syncStates.filter { $0.status == .failed }.map(\.workplaceID))
-    }
-
-    var body: some View {
-        // presentationState 与 failedWorkplaceIDs 都是每次访问全量重算的计算属性:
-        // body 顶部各取一次沿渲染路径复用,避免一次渲染重复过滤/排序、逐行重建 Set。
-        let state = presentationState
-        let failedIDs = failedWorkplaceIDs
+        let failedIDs = presentationMemo.failedWorkplaceIDs(syncStates: syncStates)
         let currentTime = now
         return VStack(spacing: 0) {
             List(selection: $appViewModel.sidebarSelection) {

@@ -272,7 +272,8 @@ final class RepositoryStore: ObservableObject {
         return gitURL == "~" ? home : home + gitURL.dropFirst(1)
     }
 
-    nonisolated private static func normalizedGitURLForComparison(_ url: String) -> String {
+    /// 归一化口径供 `ExternalRepositoryImport` 预建索引复用(原为 private)。
+    nonisolated static func normalizedGitURLForComparison(_ url: String) -> String {
         var normalized = url
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()

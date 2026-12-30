@@ -60,6 +60,54 @@ final class WorkplaceBranchSnapshotMergeTests: XCTestCase {
         XCTAssertTrue(merged.isEmpty)
     }
 
+    func test_statusOnlyMergeKeepsPreviousBranchesAndUpdatesStatus() {
+        let key = makeKey("repo")
+        let previousStatus = GitBranchStatusSnapshot(
+            currentBranch: "main",
+            hasRemoteTrackingBranch: true,
+            hasUncommittedChanges: false
+        )
+        let freshStatus = GitBranchStatusSnapshot(
+            currentBranch: "dev",
+            hasRemoteTrackingBranch: true,
+            hasUncommittedChanges: true,
+            aheadCount: 2
+        )
+        let previous = RepositoryBranchSnapshot(
+            currentBranch: "main",
+            branches: ["dev", "main"],
+            status: previousStatus
+        )
+        let fresh = RepositoryBranchSnapshot(
+            currentBranch: "dev",
+            branches: [],
+            status: freshStatus
+        )
+
+        let merged = WorkplaceBranchSnapshotMerge.mergeStatusOnly(
+            attemptedKeys: [key],
+            fresh: [key: fresh],
+            previous: [key: previous]
+        )
+
+        XCTAssertEqual(merged[key]?.currentBranch, "dev")
+        XCTAssertEqual(merged[key]?.branches, ["dev", "main"], "轻量轮次必须沿用上一轮分支名单")
+        XCTAssertEqual(merged[key]?.status, freshStatus)
+    }
+
+    func test_statusOnlyMergeKeepsPreviousWhenFetchFails() {
+        let key = makeKey("repo")
+        let previous = makeSnapshot(currentBranch: "main", branches: ["main", "dev"])
+
+        let merged = WorkplaceBranchSnapshotMerge.mergeStatusOnly(
+            attemptedKeys: [key],
+            fresh: [:],
+            previous: [key: previous]
+        )
+
+        XCTAssertEqual(merged[key], previous)
+    }
+
     private func makeKey(_ seed: String) -> RepositoryBranchCacheKey {
         RepositoryBranchCacheKey(
             workplaceID: workplaceID,

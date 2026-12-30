@@ -64,7 +64,9 @@ final class WorkplaceBranchSnapshotCache {
     var entryCount: Int { entries.count }
 
     private func touch(_ workplaceID: UUID) {
-        accessOrder.removeAll { $0 == workplaceID }
+        if let existingIndex = accessOrder.firstIndex(of: workplaceID) {
+            accessOrder.remove(at: existingIndex)
+        }
         accessOrder.append(workplaceID)
     }
 }

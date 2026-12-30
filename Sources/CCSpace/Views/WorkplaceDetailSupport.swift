@@ -838,15 +838,30 @@ enum WorkplaceRepositorySorting {
         _ states: [RepositorySyncState],
         pinnedRepositoryIDs: [UUID]
     ) -> [RepositorySyncState] {
+        guard states.count > 1 else { return states }
         let pinnedSet = Set(pinnedRepositoryIDs)
-        return states.sorted { lhs, rhs in
-            let lp = pinnedSet.contains(lhs.repositoryID)
-            let rp = pinnedSet.contains(rhs.repositoryID)
-            if lp != rp { return lp && !rp }
-            let lhsName = URL(fileURLWithPath: lhs.localPath).lastPathComponent
-            let rhsName = URL(fileURLWithPath: rhs.localPath).lastPathComponent
-            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
+        // 先为每项预计算目录名:原先 comparator 内每次比较都构造 URL + lastPathComponent,
+        // n log n 次比较 × 2 次分配。附带原始下标作稳定回退,与既有排序结果一致。
+        struct Entry {
+            let state: RepositorySyncState
+            let name: String
+            let isPinned: Bool
+            let order: Int
         }
+        let entries: [Entry] = states.enumerated().map { index, state in
+            Entry(
+                state: state,
+                name: URL(fileURLWithPath: state.localPath).lastPathComponent,
+                isPinned: pinnedSet.contains(state.repositoryID),
+                order: index
+            )
+        }
+        return entries.sorted { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
+            let comparison = lhs.name.localizedStandardCompare(rhs.name)
+            if comparison == .orderedSame { return lhs.order < rhs.order }
+            return comparison == .orderedAscending
+        }.map(\.state)
     }
 }
 

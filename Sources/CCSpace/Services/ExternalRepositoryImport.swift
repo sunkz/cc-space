@@ -65,7 +65,11 @@ enum ExternalRepositoryImport {
             guard workplacePath.isEmpty == false,
                   fileManager.fileExists(atPath: workplacePath) else { continue }
             // 工作区目录本身持锁说明创建/改名/删除正在进行,此刻的目录内容不是稳定事实。
-            guard lockedPathKeys.contains(LocalPathSafety.canonicalLockKey(for: workplacePath)) == false else { continue }
+            // 无在途锁(绝大多数轮次)时跳过 canonicalLockKey:它会逐级解析符号链接,每子目录一次开销可观。
+            if lockedPathKeys.isEmpty == false,
+               lockedPathKeys.contains(LocalPathSafety.canonicalLockKey(for: workplacePath)) {
+                continue
+            }
 
             let trackedPaths = Set(
                 syncStates
@@ -104,7 +108,10 @@ enum ExternalRepositoryImport {
                 ) else { continue }
                 guard trackedPaths.contains(LocalPathSafety.normalizedPath(childPath)) == false else { continue }
                 // 该目录正在被克隆/删除等操作持锁时跳过,避免与进行中的操作抢同一目录。
-                guard lockedPathKeys.contains(LocalPathSafety.canonicalLockKey(for: childPath)) == false else { continue }
+                if lockedPathKeys.isEmpty == false,
+                   lockedPathKeys.contains(LocalPathSafety.canonicalLockKey(for: childPath)) {
+                    continue
+                }
 
                 discovered.append(GitDirectoryCandidate(
                     workplaceID: workplace.id,
@@ -133,16 +140,38 @@ enum ExternalRepositoryImport {
         var skips: [ExternalRepositoryImportSkip] = []
         var importedCount = 0
 
+        // 预建索引:原先每个候选都对 workplaces/syncStates/repositories 各线性扫一遍,
+        // 且每次重做路径/gitURL 归一化;候选×表大小在批量纳入时平方增长。
+        var workplaceIndexByID: [UUID: Int] = [:]
+        workplaceIndexByID.reserveCapacity(updatedWorkplaces.count)
+        for (index, workplace) in updatedWorkplaces.enumerated() where workplaceIndexByID[workplace.id] == nil {
+            workplaceIndexByID[workplace.id] = index
+        }
+        var trackedPathKeys: Set<String> = []
+        trackedPathKeys.reserveCapacity(updatedSyncStates.count)
+        for state in updatedSyncStates {
+            trackedPathKeys.insert(Self.trackedPathKey(workplaceID: state.workplaceID, normalizedPath: LocalPathSafety.normalizedPath(state.localPath)))
+        }
+        var repositoryIndexByNormalizedURL: [String: Int] = [:]
+        var directoryNameKeys: Set<String> = []
+        repositoryIndexByNormalizedURL.reserveCapacity(updatedRepositories.count)
+        directoryNameKeys.reserveCapacity(updatedRepositories.count)
+        for (index, repository) in updatedRepositories.enumerated() {
+            let normalizedURL = RepositoryStore.normalizedGitURLForComparison(repository.gitURL)
+            if repositoryIndexByNormalizedURL[normalizedURL] == nil {
+                repositoryIndexByNormalizedURL[normalizedURL] = index
+            }
+            directoryNameKeys.insert(repository.effectiveDirectoryName.lowercased())
+        }
+
         for item in discovered {
-            guard let workplaceIndex = updatedWorkplaces.firstIndex(where: { $0.id == item.workplaceID }) else {
+            guard let workplaceIndex = workplaceIndexByID[item.workplaceID] else {
                 skips.append(ExternalRepositoryImportSkip(reason: .workplaceMissing, path: item.path))
                 continue
             }
             let normalizedItemPath = LocalPathSafety.normalizedPath(item.path)
-            guard updatedSyncStates.contains(where: {
-                $0.workplaceID == item.workplaceID
-                    && LocalPathSafety.normalizedPath($0.localPath) == normalizedItemPath
-            }) == false else {
+            let itemPathKey = Self.trackedPathKey(workplaceID: item.workplaceID, normalizedPath: normalizedItemPath)
+            guard trackedPathKeys.contains(itemPathKey) == false else {
                 // 同一批里两个候选指向同一目录(或快照期间已被别的路径建好行)。
                 skips.append(ExternalRepositoryImportSkip(reason: .pathAlreadyTracked, path: item.path))
                 continue
@@ -158,7 +187,8 @@ enum ExternalRepositoryImport {
             }
 
             let repositoryID: UUID
-            if let matched = updatedRepositories.first(where: { RepositoryStore.gitURLsMatch($0.gitURL, gitURL) }) {
+            if let matchedIndex = repositoryIndexByNormalizedURL[RepositoryStore.normalizedGitURLForComparison(gitURL)] {
+                let matched = updatedRepositories[matchedIndex]
                 guard updatedWorkplaces[workplaceIndex].selectedRepositoryIDs.contains(matched.id) == false,
                       updatedSyncStates.contains(where: {
                           $0.workplaceID == item.workplaceID && $0.repositoryID == matched.id
@@ -172,9 +202,7 @@ enum ExternalRepositoryImport {
                 repositoryID = matched.id
             } else {
                 let folderKey = item.folderName.lowercased()
-                guard updatedRepositories.contains(where: {
-                    $0.effectiveDirectoryName.lowercased() == folderKey
-                }) == false else {
+                guard directoryNameKeys.contains(folderKey) == false else {
                     // 本地目录名必须全局唯一,撞上其它仓库的目录需由用户先处理。
                     skips.append(ExternalRepositoryImportSkip(reason: .directoryNameConflict, path: item.path))
                     continue
@@ -187,6 +215,8 @@ enum ExternalRepositoryImport {
                     updatedAt: now
                 )
                 updatedRepositories.append(repository)
+                repositoryIndexByNormalizedURL[RepositoryStore.normalizedGitURLForComparison(gitURL)] = updatedRepositories.count - 1
+                directoryNameKeys.insert(folderKey)
                 repositoryID = repository.id
             }
 
@@ -201,6 +231,7 @@ enum ExternalRepositoryImport {
                 lastSyncedAt: nil,
                 hasLocalDirectory: true
             ))
+            trackedPathKeys.insert(itemPathKey)
             importedCount += 1
         }
 
@@ -212,5 +243,9 @@ enum ExternalRepositoryImport {
             importedCount: importedCount,
             changed: importedCount > 0
         )
+    }
+
+    private static func trackedPathKey(workplaceID: UUID, normalizedPath: String) -> String {
+        "\(workplaceID.uuidString)|\(normalizedPath)"
     }
 }

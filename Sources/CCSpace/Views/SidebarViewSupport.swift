@@ -39,29 +39,48 @@ struct SidebarPresentationState {
             }
         }
 
+        // 分支排序键按工作区预计算一次:原先每次比较都 trim 双方 branch 再拼 Allocation。
+        let branchKeys = Self.normalizedBranchKeys(for: workplaces, sortMode: sortMode)
         activeWorkplaces = filteredWorkplaces
             .filter { !$0.isArchived }
-            .sorted { Self.compareActiveWorkplaces($0, $1, sortMode: sortMode) }
+            .sorted { Self.compareActiveWorkplaces($0, $1, sortMode: sortMode, branchKeys: branchKeys) }
         archivedWorkplaces = filteredWorkplaces
             .filter(\.isArchived)
-            .sorted { Self.compareBySortMode($0, $1, sortMode: sortMode) }
+            .sorted { Self.compareBySortMode($0, $1, sortMode: sortMode, branchKeys: branchKeys) }
+    }
+
+    private static func normalizedBranchKeys(
+        for workplaces: [Workplace],
+        sortMode: WorkplaceSortMode
+    ) -> [UUID: String] {
+        guard sortMode == .branch else { return [:] }
+        var keys: [UUID: String] = [:]
+        keys.reserveCapacity(workplaces.count)
+        for workplace in workplaces {
+            if let branch = normalizedBranch(workplace) {
+                keys[workplace.id] = branch
+            }
+        }
+        return keys
     }
 
     private static func compareActiveWorkplaces(
         _ lhs: Workplace,
         _ rhs: Workplace,
-        sortMode: WorkplaceSortMode
+        sortMode: WorkplaceSortMode,
+        branchKeys: [UUID: String]
     ) -> Bool {
         if lhs.isPinned != rhs.isPinned {
             return lhs.isPinned && !rhs.isPinned
         }
-        return compareBySortMode(lhs, rhs, sortMode: sortMode)
+        return compareBySortMode(lhs, rhs, sortMode: sortMode, branchKeys: branchKeys)
     }
 
     private static func compareBySortMode(
         _ lhs: Workplace,
         _ rhs: Workplace,
-        sortMode: WorkplaceSortMode
+        sortMode: WorkplaceSortMode,
+        branchKeys: [UUID: String]
     ) -> Bool {
         switch sortMode {
         case .name:
@@ -73,8 +92,8 @@ struct SidebarPresentationState {
             }
             return compareNames(lhs, rhs)
         case .branch:
-            if let lhsBranch = normalizedBranch(lhs) {
-                if let rhsBranch = normalizedBranch(rhs) {
+            if let lhsBranch = branchKeys[lhs.id] {
+                if let rhsBranch = branchKeys[rhs.id] {
                     let comparison = lhsBranch.localizedStandardCompare(rhsBranch)
                     if comparison != .orderedSame {
                         return comparison == .orderedAscending
@@ -82,7 +101,7 @@ struct SidebarPresentationState {
                 } else {
                     return true
                 }
-            } else if normalizedBranch(rhs) != nil {
+            } else if branchKeys[rhs.id] != nil {
                 return false
             }
             return compareNames(lhs, rhs)
@@ -102,6 +121,52 @@ struct SidebarPresentationState {
             return lhs.id.uuidString < rhs.id.uuidString
         }
         return comparison == .orderedAscending
+    }
+}
+
+/// 侧栏展示状态缓存:排序含 `localizedStandardCompare`,而侧栏在 30s 相对时间 tick、
+/// 选中态变化(ObservedObject 通知)时都会重建 body。输入未变时复用上次结果,只做 O(n) 等值比较。
+final class SidebarPresentationMemo {
+    private var cachedWorkplaces: [Workplace] = []
+    private var cachedSearchText = ""
+    private var cachedSortMode: WorkplaceSortMode?
+    private var cachedState: SidebarPresentationState?
+    private var cachedFailedInputs: [RepositorySyncState] = []
+    private var cachedFailedIDs: Set<UUID> = []
+    private var hasCachedFailedIDs = false
+
+    func state(
+        workplaces: [Workplace],
+        searchText: String,
+        sortMode: WorkplaceSortMode
+    ) -> SidebarPresentationState {
+        if let cachedState,
+           cachedSortMode == sortMode,
+           cachedSearchText == searchText,
+           cachedWorkplaces == workplaces {
+            return cachedState
+        }
+        let state = SidebarPresentationState(
+            workplaces: workplaces,
+            searchText: searchText,
+            sortMode: sortMode
+        )
+        cachedWorkplaces = workplaces
+        cachedSearchText = searchText
+        cachedSortMode = sortMode
+        cachedState = state
+        return state
+    }
+
+    func failedWorkplaceIDs(syncStates: [RepositorySyncState]) -> Set<UUID> {
+        if hasCachedFailedIDs, cachedFailedInputs == syncStates {
+            return cachedFailedIDs
+        }
+        let ids = Set(syncStates.lazy.filter { $0.status == .failed }.map(\.workplaceID))
+        cachedFailedInputs = syncStates
+        cachedFailedIDs = ids
+        hasCachedFailedIDs = true
+        return ids
     }
 }
 

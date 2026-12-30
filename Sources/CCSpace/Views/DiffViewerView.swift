@@ -269,16 +269,19 @@ private struct DiffFileCard: View {
     let fullFileContent: (@Sendable (GitDiffEntry) async -> String?)?
     @Binding var isExpanded: Bool
     var onDiscard: (() -> Void)? = nil
-    /// patch 解析缓存(引用类型,写入不触发视图刷新):折叠/展开任一文件都会让兄弟卡片
-    /// 重算 body,不缓存则每次重跑逐行解析与双栏配对。
-    @State private var parseMemo = PatchParseMemo()
+    /// patch 解析结果(全量行、双栏配对、过滤后的变更行):在后台任务算好后整块落回 @State。
+    /// 原先在 body 里同步解析,大 diff 直接卡主线程;过滤结果也改为预计算,
+    /// 展开/折叠兄弟卡片触发 body 重算时不再重复 filter。
+    @State private var parsedDisplay: ParsedPatchDisplay?
     @State private var expandedLines: [DiffPatchLine]?
     @State private var expandedSplitRows: [DiffSplitRow]?
     /// 全文展开请求的代际号:.task(id:) 与 onChange 里的裸 Task 可并发取全文,
     /// 旧 diff 的结果晚到会覆盖新结果,必须按代际落笔。
     @State private var expandGeneration = 0
     @State private var expandTask: Task<Void, Never>?
-    @State private var isDiscardHovered = false
+
+    /// 超过该行数改用 LazyVStack 按需构建行视图,避免万行 diff 一次性建出全部文本视图。
+    private static let lazyRowThreshold = 200
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -287,6 +290,9 @@ private struct DiffFileCard: View {
                 Divider().opacity(0.6)
                 patchContent
             }
+        }
+        .task(id: diff.id) {
+            await parsePatchIfNeeded()
         }
         .task(id: showAllLines) {
             await expandFullFileIfNeeded()
@@ -297,11 +303,16 @@ private struct DiffFileCard: View {
             expandGeneration += 1
         }
         .onChange(of: diff) { oldDiff, newDiff in
-            // 聚焦刷新后同一路径带回新 patch:全文展开结果必须作废,否则开关打开时
-            // 仍展示旧磁盘内容(解析行缓存由 patch 内容比对兜底)。
+            // 聚焦刷新后同一路径带回新 patch:全文展开结果与行缓存必须作废,否则开关打开时
+            // 仍展示旧磁盘内容。
             guard oldDiff.patch != newDiff.patch else { return }
+            parsedDisplay = nil
             expandedLines = nil
             expandedSplitRows = nil
+            // .task(id: diff.id) 会在 id 变化时自动重跑;hash 碰撞等 id 未变的场景在这里兜底重解析。
+            if oldDiff.id == newDiff.id {
+                Task { await parsePatchIfNeeded() }
+            }
             if showAllLines {
                 // .task(id: showAllLines) 不会因 diff 变化重跑,这里主动重新取全文;
                 // 旧请求不取消也会因代际 +1 被丢弃落笔,取消只是省一次取数。
@@ -357,22 +368,9 @@ private struct DiffFileCard: View {
             .accessibilityLabel(isExpanded ? "折叠文件改动" : "展开文件改动")
 
             if let onDiscard {
-                Button {
-                    onDiscard()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isDiscardHovered ? Color.red : Color.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            isDiscardHovered ? Color.red.opacity(0.1) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .onHover { isDiscardHovered = $0 }
-                .accessibilityLabel("丢弃该文件的全部改动，恢复到上次提交")
-                .help("丢弃该文件的全部改动，恢复到上次提交")
+                // 悬停态拆到独立子视图:原先 isDiscardHovered 是卡片级 @State,
+                // 指针划过按钮会重算整张卡片 body(含数万行列表)。
+                DiffDiscardButton(onDiscard: onDiscard)
             }
             statBadges
             Button {
@@ -427,14 +425,18 @@ private struct DiffFileCard: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
         } else {
-            VStack(alignment: .leading, spacing: 0) {
+            Group {
                 if isSplitView {
-                    ForEach(Array(filteredSplitRows.enumerated()), id: \.offset) { _, row in
-                        DiffSplitRowView(row: row)
+                    rowsContainer(count: displaySplitRows.count) {
+                        ForEach(displaySplitRows.indices, id: \.self) { index in
+                            DiffSplitRowView(row: displaySplitRows[index])
+                        }
                     }
                 } else {
-                    ForEach(Array(filteredLines.enumerated()), id: \.offset) { _, line in
-                        DiffPatchLineView(line: line)
+                    rowsContainer(count: displayLines.count) {
+                        ForEach(displayLines.indices, id: \.self) { index in
+                            DiffPatchLineView(line: displayLines[index])
+                        }
                     }
                 }
             }
@@ -443,19 +445,28 @@ private struct DiffFileCard: View {
         }
     }
 
-    private var parsedPatch: (lines: [DiffPatchLine], splitRows: [DiffSplitRow]) {
-        if parseMemo.cachedID == diff.id {
-            if parseMemo.cachedPatch == diff.patch {
-                return (parseMemo.lines, parseMemo.splitRows)
-            }
+    /// 小 diff 用 VStack(布局简单、滚动稳定);超过阈值换 LazyVStack 按需构建行视图。
+    @ViewBuilder
+    private func rowsContainer<Content: View>(
+        count: Int,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if count > Self.lazyRowThreshold {
+            LazyVStack(alignment: .leading, spacing: 0) { content() }
+        } else {
+            VStack(alignment: .leading, spacing: 0) { content() }
         }
-        let lines = DiffPatchLineParser.parse(diff.patch)
-        let splitRows = DiffSplitRowBuilder.rows(from: lines)
-        parseMemo.cachedID = diff.id
-        parseMemo.cachedPatch = diff.patch
-        parseMemo.lines = lines
-        parseMemo.splitRows = splitRows
-        return (lines, splitRows)
+    }
+
+    /// 后台解析 patch 并按当前展示模式准备过滤结果;落笔前校验 patch 未变且任务未取消。
+    @MainActor
+    private func parsePatchIfNeeded() async {
+        let patch = diff.patch
+        let parsed = await Task.detached(priority: .userInitiated) {
+            ParsedPatchDisplay.make(patch: patch)
+        }.value
+        guard Task.isCancelled == false, diff.patch == patch else { return }
+        parsedDisplay = parsed
     }
 
     /// @MainActor:体内读写 @State 并触发 memo 引用类型写入,须与主线程 body 同隔离域;
@@ -468,7 +479,17 @@ private struct DiffFileCard: View {
         let content = await fullFileContent(diff)
         // 取全文期间若有更新请求(diff 刷新/开关重开)发起,本次结果已过时,禁止落笔。
         guard generation == expandGeneration else { return }
-        let patchLines = parsedPatch.lines
+        let patchLines: [DiffPatchLine]
+        if let parsedLines = parsedDisplay?.lines {
+            patchLines = parsedLines
+        } else {
+            // 解析任务尚未完成(或已被取消):直接后台补解析,不阻塞主线程。
+            let patch = diff.patch
+            patchLines = await Task.detached(priority: .userInitiated) {
+                DiffPatchLineParser.parse(patch)
+            }.value
+            guard generation == expandGeneration else { return }
+        }
         // 展开与双栏配对是纯函数,单文件几万行时开销可观:放后台任务算,
         // 主线程只做代际比对与落笔。
         let expanded = await Task.detached(priority: .userInitiated) {
@@ -482,28 +503,19 @@ private struct DiffFileCard: View {
     }
 
     /// 全文取到之前先按 patch 行展示,内容到达后自动补全(hunk 间行是在容器里追加的)。
-    private var filteredLines: [DiffPatchLine] {
+    private var displayLines: [DiffPatchLine] {
         if showAllLines {
-            return expandedLines ?? parsedPatch.lines
+            return expandedLines ?? parsedDisplay?.lines ?? []
         }
-        return parsedPatch.lines.filter { $0.kind != .context }
+        return parsedDisplay?.changedLines ?? []
     }
 
-    private var filteredSplitRows: [DiffSplitRow] {
+    private var displaySplitRows: [DiffSplitRow] {
         if showAllLines {
             if let expandedSplitRows { return expandedSplitRows }
-            return parsedPatch.splitRows
+            return parsedDisplay?.splitRows ?? []
         }
-        return parsedPatch.splitRows.filter { row in
-            switch row.content {
-            case .hunkHeader, .note:
-                return true
-            case .pair(let left, let right):
-                let leftChanged = left?.kind == .added || left?.kind == .removed
-                let rightChanged = right?.kind == .added || right?.kind == .removed
-                return leftChanged || rightChanged
-            }
-        }
+        return parsedDisplay?.changedSplitRows ?? []
     }
 
     private var changeTypeIcon: String {
@@ -525,13 +537,59 @@ private struct DiffFileCard: View {
     }
 }
 
-private final class PatchParseMemo {
-    var cachedID: String?
-    /// diff.id 只是文件路径:同一路径可能带回新 patch,只比 id 会让正文停在旧内容而
-    /// header 是新的,用户可能基于陈旧 diff 执行「丢弃改动」——须按内容判定命中。
-    var cachedPatch: String?
-    var lines: [DiffPatchLine] = []
-    var splitRows: [DiffSplitRow] = []
+/// 单个 patch 的解析与过滤结果(在后台线程一次算出,主线程只消费)。
+private struct ParsedPatchDisplay: Equatable {
+    let lines: [DiffPatchLine]
+    let splitRows: [DiffSplitRow]
+    let changedLines: [DiffPatchLine]
+    let changedSplitRows: [DiffSplitRow]
+
+    static func make(patch: String) -> ParsedPatchDisplay {
+        let lines = DiffPatchLineParser.parse(patch)
+        let splitRows = DiffSplitRowBuilder.rows(from: lines)
+        return ParsedPatchDisplay(
+            lines: lines,
+            splitRows: splitRows,
+            changedLines: lines.filter { $0.kind != .context },
+            changedSplitRows: splitRows.filter(isChangedRow)
+        )
+    }
+
+    private static func isChangedRow(_ row: DiffSplitRow) -> Bool {
+        switch row.content {
+        case .hunkHeader, .note:
+            return true
+        case .pair(let left, let right):
+            let leftChanged = left?.kind == .added || left?.kind == .removed
+            let rightChanged = right?.kind == .added || right?.kind == .removed
+            return leftChanged || rightChanged
+        }
+    }
+}
+
+/// 卡片头部的「丢弃改动」按钮:悬停态内聚在子视图里,只在按钮自身重绘。
+private struct DiffDiscardButton: View {
+    let onDiscard: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            onDiscard()
+        } label: {
+            Image(systemName: "arrow.uturn.backward")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isHovered ? Color.red : Color.secondary)
+                .frame(width: 22, height: 22)
+                .background(
+                    isHovered ? Color.red.opacity(0.1) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("丢弃该文件的全部改动，恢复到上次提交")
+        .help("丢弃该文件的全部改动，恢复到上次提交")
+    }
 }
 
 private struct DiffSplitRowView: View {

@@ -35,6 +35,9 @@ struct BranchCompareWindowView: View {
     /// payload 代际号:WindowGroup 复用同一窗口更换 payload 时,旧仓库的进行中加载
     /// 不得再把结果写进新仓库的状态(与 DiffWindowView 的 payloadGeneration 同模式)。
     @State private var payloadGeneration = 0
+    /// 窗口聚焦刷新的最小间隔:快速切窗不重复重取分支上下文与整份 diff。
+    @State private var lastFocusRefreshAt = Date.distantPast
+    private static let minFocusRefreshInterval: TimeInterval = 2
 
     private var source: RepositoryWindowContext.DiffSource {
         .compare(base: baseRef ?? "", head: headRef)
@@ -108,6 +111,9 @@ struct BranchCompareWindowView: View {
             // 相等 payload 的 openWindow 只聚焦已开窗口不重建内容:聚焦时刷新上下文与差异;
             // 首开的 becomeKey 与 onAppear 重叠,由 hasLoadedInitialData 跳过。
             guard hasLoadedInitialData else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastFocusRefreshAt) >= Self.minFocusRefreshInterval else { return }
+            lastFocusRefreshAt = now
             loadBranchContext()
             reloadDiff()
         }

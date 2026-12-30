@@ -6,6 +6,8 @@ private actor WorkplaceBranchLoaderGitServiceSpy: GitServicing {
     private(set) var activeOperationCount = 0
     private(set) var maxActiveOperationCount = 0
     private(set) var currentBranchCalls: [String] = []
+    private(set) var branchesCalls = 0
+    private(set) var branchSnapshotInfoCalls = 0
     private var directoriesWithoutStatus = Set<String>()
     private var branchesByDirectory: [String: [String]] = [:]
     private var currentBranchByDirectory: [String: String] = [:]
@@ -46,12 +48,37 @@ private actor WorkplaceBranchLoaderGitServiceSpy: GitServicing {
     }
 
     func branches(in directory: String) async -> [String]? {
+        branchesCalls += 1
         activeOperationCount += 1
         maxActiveOperationCount = max(maxActiveOperationCount, activeOperationCount)
         defer { activeOperationCount -= 1 }
 
         try? await Task.sleep(for: operationDelay)
         return branchesByDirectory[directory] ?? ["main"]
+    }
+
+    func branchSnapshotInfo(in directory: String) async -> BranchSnapshotInfo? {
+        branchSnapshotInfoCalls += 1
+        let branch = await currentBranch(in: directory)
+        let branchList = await branches(in: directory)
+        guard branch != nil || directoriesWithoutStatus.contains(directory) == false else { return nil }
+        guard let branchList else { return nil }
+        let status: GitBranchStatusSnapshot? = directoriesWithoutStatus.contains(directory)
+            ? nil
+            : GitBranchStatusSnapshot(
+                currentBranch: branch,
+                hasRemoteTrackingBranch: true,
+                hasUncommittedChanges: false
+            )
+        return BranchSnapshotInfo(
+            currentBranch: branch,
+            branches: branchList,
+            status: status ?? GitBranchStatusSnapshot(
+                currentBranch: branch,
+                hasRemoteTrackingBranch: false,
+                hasUncommittedChanges: false
+            )
+        )
     }
 
     func remoteURL(in directory: String) async -> String? { "git@github.com:test/repo.git" }
@@ -171,5 +198,47 @@ final class WorkplaceBranchLoaderTests: XCTestCase {
         XCTAssertEqual(snapshots[key]?.currentBranch, "release/ios")
         XCTAssertEqual(snapshots[key]?.branches, ["main", "release/ios"])
         XCTAssertEqual(currentBranchCalls, [existingState.localPath])
+    }
+
+    func test_statusOnlyModeUsesSingleStatusSourceAndLeavesBranchesForMerge() async throws {
+        let root = makeTestRootURL()
+        try FileManager.default.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: nil
+        )
+
+        let directory = root.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: nil
+        )
+        let state = RepositorySyncState(
+            workplaceID: UUID(),
+            repositoryID: UUID(),
+            status: .success,
+            localPath: directory.path,
+            lastError: nil,
+            lastSyncedAt: nil,
+            hasLocalDirectory: true
+        )
+
+        let gitService = WorkplaceBranchLoaderGitServiceSpy(operationDelay: .zero)
+        await gitService.setCurrentBranch("feature", for: state.localPath)
+        await gitService.setBranches(["main", "feature"], for: state.localPath)
+
+        let snapshots = await WorkplaceBranchLoader.loadBranchSnapshots(
+            for: [state],
+            gitService: gitService,
+            mode: .statusOnly
+        )
+        let key = RepositoryBranchCacheKey(state: state)
+        XCTAssertEqual(snapshots[key]?.currentBranch, "feature")
+        XCTAssertEqual(snapshots[key]?.branches, [])
+        let snapshotInfoCalls = await gitService.branchSnapshotInfoCalls
+        let branchesCalls = await gitService.branchesCalls
+        XCTAssertEqual(snapshotInfoCalls, 0, "statusOnly 不应再走双进程的 branchSnapshotInfo")
+        XCTAssertEqual(branchesCalls, 0, "statusOnly 不应枚举分支名单")
     }
 }

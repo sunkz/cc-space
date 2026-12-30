@@ -6,7 +6,9 @@ private enum WorkplaceDetailRefreshInterval {
     /// 分支快照最小重载间隔:每次重载对每个本地仓库各起一个 git 进程,不跟 5 秒心跳走
     /// (角标延迟 30 秒可接受,进程数降到 1/6)。
     static let branchSnapshotReload: TimeInterval = 30
-    static let minFocusEventInterval: TimeInterval = 2
+    /// 聚焦类事件的最小刷新间隔。聚焦刷新只跑 statusOnly(每仓 1 个进程),5 秒足以吸收
+    /// 切窗口/切 App 连发的 didBecomeKey,又不至于让 IDE↔终端来回切换时反复全量扫描。
+    static let minFocusEventInterval: TimeInterval = 5
 }
 
 struct WorkplaceDetailActions {
@@ -79,6 +81,11 @@ struct WorkplaceDetailView: View {
     /// 上次"因活动刷新状态"的时刻。默认取挂载此刻:挂载本身就排了一轮快照扫描,
     /// 启动/切换时连着到达的 `didBecomeKey` 若按 nil 处理会绕过节流,再补一整轮。
     @State private var lastFocusRefreshTime = Date()
+    /// 最近一次真正排定快照扫描/轮询派发的时刻:轮询循环与聚焦刷新共享,避免聚焦刷新刚扫完
+    /// 5 秒心跳又立刻补一轮全量扫描。
+    @State private var lastSnapshotReloadTime = Date()
+    /// 下一次排程要跑的快照档位。在途轮次收尾时回到 `.statusOnly`,直到收到 full 请求。
+    @State private var pendingBranchRefreshMode: BranchSnapshotRefreshMode = .full
     @State private var hostWindow: NSWindow?
     @State private var periodicRefreshTask: Task<Void, Never>?
     /// scenePhase 的 @State 镜像:长驻任务捕获首帧视图拷贝,@Environment 的值在拷贝上是冻结快照(同 RootSplitView)。
@@ -162,7 +169,6 @@ struct WorkplaceDetailView: View {
         }
         hasher.combine(workplace.branch)
         hasher.combine(branchRefreshSeed)
-        hasher.combine(periodicRefreshSeed)
         hasher.combine(manualRefreshSeed)
         return hasher.finalize()
     }
@@ -320,8 +326,13 @@ struct WorkplaceDetailView: View {
             guard (note.object as? NSWindow) == hostWindow else { return }
             triggerFocusDrivenStatusRefresh()
         }
+        // 分支名单变更源(挂载/动作完成/手动刷新/工作分支改动)→ full 快照(status + for-each-ref)。
         .onChange(of: branchRefreshToken, initial: true) { _, _ in
-            scheduleBranchSnapshotRefresh()
+            scheduleBranchSnapshotRefresh(mode: .full)
+        }
+        // 30s 周期轮询与聚焦刷新 → 只更新状态角标(statusOnly),分支名单沿用上一轮。
+        .onChange(of: periodicRefreshSeed) { _, _ in
+            scheduleBranchSnapshotRefresh(mode: .statusOnly)
         }
         // 兜底:锁释放瞬间补一次快照重载。动作完成时的 invalidate 若恰在 isActionLocked 仍为 true 的渲染帧里
         // 被消费,loadBranches 会被守卫跳过且不再有第二次 token 变化(故观察镜像,避免每帧多构造 presentationState)。
@@ -330,7 +341,7 @@ struct WorkplaceDetailView: View {
             // branchRefreshToken 变化通常已单独触发一次加载;这里只在没有在途任务时兜底,
             // 否则同一次提交里的两个 onChange 会把全量分支扫描排队跑两轮。
             guard branchRefreshTask == nil else { return }
-            scheduleBranchSnapshotRefresh()
+            scheduleBranchSnapshotRefresh(mode: .full)
         }
         .onDisappear {
             stopPeriodicStatusRefresh()
@@ -372,9 +383,8 @@ struct WorkplaceDetailView: View {
     /// 那在长驻任务捕获的首帧拷贝上是冻结快照。@MainActor:每拍直写 @State 须落主执行器;Task.sleep 异步等待不阻塞主线程。
     @MainActor
     private func runPeriodicStatusRefresh() async {
-        // 基线取"此刻"而不是 distantPast:本循环由挂载/回前台启动,同一时刻挂载首轮扫描已经在跑,
-        // distantPast 会让第一个 5s 心跳无条件判定"已过 30s",每次都多排一整轮全量扫描(21 仓 = 42 个进程)。
-        var lastSnapshotReload = Date()
+        // 基线由 @State lastSnapshotReloadTime 承载(初值=挂载此刻):与聚焦刷新/实际扫描共享,
+        // 聚焦刷新刚扫过时轮询不会紧接着再补一轮。
         while true {
             do {
                 try await Task.sleep(for: .seconds(WorkplaceDetailRefreshInterval.activeGitStatus))
@@ -383,9 +393,9 @@ struct WorkplaceDetailView: View {
             }
             guard localDirectoryMirror.hasAnyLocalDirectory else { continue }
             let now = Date()
-            guard now.timeIntervalSince(lastSnapshotReload)
+            guard now.timeIntervalSince(lastSnapshotReloadTime)
                 >= WorkplaceDetailRefreshInterval.branchSnapshotReload else { continue }
-            lastSnapshotReload = now
+            lastSnapshotReloadTime = now
             periodicRefreshSeed += 1
         }
     }
@@ -566,7 +576,7 @@ struct WorkplaceDetailView: View {
     /// @MainActor:await 回来后直写 @State(branchSnapshots)需在主执行器落笔,快照加载本体仍在后台。
     /// 返回值表示本轮是否真正完成加载:被动作锁/非活跃跳过的轮次不得据此展示"已刷新"提示。
     @MainActor
-    private func loadBranches() async -> Bool {
+    private func loadBranches(mode: BranchSnapshotRefreshMode) async -> Bool {
         let localSyncStates = localDirectoryMirror.localDirectoryStates
         let attemptedKeys = localSyncStates.map { RepositoryBranchCacheKey(state: $0) }
         guard localSyncStates.isEmpty == false else {
@@ -582,7 +592,7 @@ struct WorkplaceDetailView: View {
         // 挂载首轮先试缓存:来回切是连续操作,每次都重扫会白付一遍 git 进程风暴(每仓 2 个进程)
         // 与"空列表 → 数百毫秒后回填"的跳动。年龄上限沿用 `branchSnapshotReload`:角标允许 30s 延迟,
         // 缓存复用就不是新的宽松口径;窗口重新获得焦点(didBecomeKey)另有节流,不受这里影响。
-        if hasCheckedCacheAtMount == false {
+        if mode == .full, hasCheckedCacheAtMount == false {
             hasCheckedCacheAtMount = true
             if branchSnapshotCache.canReuse(
                 for: workplace.id,
@@ -594,19 +604,32 @@ struct WorkplaceDetailView: View {
         }
 
         // 本轮扫描已开始,视同刚做过一次聚焦刷新:挂载后紧接着到达的 `didBecomeKeyNotification`
-        // 走的是同一条节流窗,不该让它把同一份工作再排一遍。
+        // 走的是同一条节流窗,不该让它把同一份工作再排一遍;轮询循环也据此顺延 30s。
         lastFocusRefreshTime = Date()
+        lastSnapshotReloadTime = Date()
 
         let snapshots = await WorkplaceBranchLoader.loadBranchSnapshots(
             for: localSyncStates,
-            gitService: gitService
+            gitService: gitService,
+            mode: mode
         )
         guard Task.isCancelled == false else { return false }
-        let merged = WorkplaceBranchSnapshotMerge.merge(
-            attemptedKeys: attemptedKeys,
-            fresh: snapshots,
-            previous: branchSnapshots
-        )
+        let merged: [RepositoryBranchCacheKey: RepositoryBranchSnapshot]
+        switch mode {
+        case .full:
+            merged = WorkplaceBranchSnapshotMerge.merge(
+                attemptedKeys: attemptedKeys,
+                fresh: snapshots,
+                previous: branchSnapshots
+            )
+        case .statusOnly:
+            // statusOnly 新快照的 branches 为空:沿用上一轮 full 快照的名单,只更新状态与当前分支。
+            merged = WorkplaceBranchSnapshotMerge.mergeStatusOnly(
+                attemptedKeys: attemptedKeys,
+                fresh: snapshots,
+                previous: branchSnapshots
+            )
+        }
         // 30s 轮询里状态绝大多数时候没变:同值写回 @State 仍会整页重建(含 toolbar 玻璃容器),
         // 比较后仅在内容变化时写回;缓存仍照常记账更新时间戳以维持复用窗口。
         if merged != branchSnapshots {
@@ -616,7 +639,11 @@ struct WorkplaceDetailView: View {
         return true
     }
 
-    private func scheduleBranchSnapshotRefresh() {
+    private func scheduleBranchSnapshotRefresh(mode: BranchSnapshotRefreshMode = .full) {
+        // 在途/排队请求合并档位:full 覆盖 statusOnly,statusOnly 不降级已排的 full。
+        if mode == .full || pendingBranchRefreshMode != .full {
+            pendingBranchRefreshMode = mode
+        }
         guard branchRefreshTask == nil else {
             hasQueuedBranchRefresh = true
             return
@@ -628,7 +655,10 @@ struct WorkplaceDetailView: View {
             var didLoadSnapshots = false
             repeat {
                 hasQueuedBranchRefresh = false
-                didLoadSnapshots = await loadBranches() || didLoadSnapshots
+                let currentMode = pendingBranchRefreshMode
+                // 本轮之后默认回到轻量档,除非期间又收到 full 请求把它抬回 .full。
+                pendingBranchRefreshMode = .statusOnly
+                didLoadSnapshots = await loadBranches(mode: currentMode) || didLoadSnapshots
             } while hasQueuedBranchRefresh && Task.isCancelled == false
 
             // 手动刷新的反馈在真正完成后展示,本轮全被动作锁/非活跃跳过时不展示;任务被取消时保留待展示反馈,
@@ -648,11 +678,13 @@ struct WorkplaceDetailView: View {
     /// 聚焦类事件驱动的立即刷新;做最小间隔节流,重复触发时依赖分支加载任务的排队去重。
     private func triggerFocusDrivenStatusRefresh() {
         guard syncStates.contains(where: \.hasLocalDirectory) else { return }
-        if Date.now.timeIntervalSince(lastFocusRefreshTime)
+        let now = Date.now
+        if now.timeIntervalSince(lastFocusRefreshTime)
             < WorkplaceDetailRefreshInterval.minFocusEventInterval {
             return
         }
-        lastFocusRefreshTime = .now
+        lastFocusRefreshTime = now
+        lastSnapshotReloadTime = now
         periodicRefreshSeed += 1
     }
 
@@ -826,6 +858,29 @@ enum WorkplaceBranchSnapshotMerge {
         merged.reserveCapacity(attemptedKeys.count)
         for key in attemptedKeys {
             merged[key] = fresh[key] ?? previous[key]
+        }
+        return merged
+    }
+
+    /// 轻量(statusOnly)轮次合并:新快照只带 status/currentBranch,分支名单沿用上一轮;
+    /// 本轮取数失败的 key 同样保留上一轮。名单首次缺失时仍为空,下一轮 full 补齐。
+    static func mergeStatusOnly(
+        attemptedKeys: [RepositoryBranchCacheKey],
+        fresh: [RepositoryBranchCacheKey: RepositoryBranchSnapshot],
+        previous: [RepositoryBranchCacheKey: RepositoryBranchSnapshot]
+    ) -> [RepositoryBranchCacheKey: RepositoryBranchSnapshot] {
+        var merged: [RepositoryBranchCacheKey: RepositoryBranchSnapshot] = [:]
+        merged.reserveCapacity(attemptedKeys.count)
+        for key in attemptedKeys {
+            if let freshSnapshot = fresh[key] {
+                merged[key] = RepositoryBranchSnapshot(
+                    currentBranch: freshSnapshot.currentBranch,
+                    branches: previous[key]?.branches ?? freshSnapshot.branches,
+                    status: freshSnapshot.status
+                )
+            } else {
+                merged[key] = previous[key]
+            }
         }
         return merged
     }

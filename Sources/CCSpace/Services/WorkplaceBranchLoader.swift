@@ -23,14 +23,24 @@ struct RepositoryBranchSnapshot: Equatable {
     let status: GitBranchStatusSnapshot?
 }
 
+/// 快照加载档位:
+/// - `.full`:status + for-each-ref 两个 git 进程/仓(首载、动作后、手动刷新——分支名单可能变化);
+/// - `.statusOnly`:只跑 status 一个进程/仓(30s 轮询与聚焦刷新——只更新脏/领先/落后角标,
+///   分支名单沿用上一轮)。21 仓周期扫描的进程数直接减半。
+enum BranchSnapshotRefreshMode: Sendable {
+    case full
+    case statusOnly
+}
+
 enum WorkplaceBranchLoader {
-    /// 每仓快照同时起 status + for-each-ref 两个 git 进程;并发上限压到 4(最多 8 进程),
+    /// 每仓快照最多同时起 status + for-each-ref 两个 git 进程;并发上限压到 4(最多 8 进程),
     /// 避免 21 仓轮询扫描时瞬时数十进程占满 CPU/磁盘导致前台交互掉帧。
     static let maxConcurrentSnapshotLoads = 4
 
     static func loadBranchSnapshots(
         for syncStates: [RepositorySyncState],
-        gitService: GitServicing
+        gitService: GitServicing,
+        mode: BranchSnapshotRefreshMode = .full
     ) async -> [RepositoryBranchCacheKey: RepositoryBranchSnapshot] {
         let branchStates = syncStates.filter(\.hasLocalDirectory)
         guard branchStates.isEmpty == false else { return [:] }
@@ -39,7 +49,7 @@ enum WorkplaceBranchLoader {
             branchStates,
             maxConcurrentTasks: maxConcurrentSnapshotLoads
         ) { state in
-            await loadBranchSnapshot(for: state, gitService: gitService)
+            await loadBranchSnapshot(for: state, gitService: gitService, mode: mode)
         }
 
         var snapshots: [RepositoryBranchCacheKey: RepositoryBranchSnapshot] = [:]
@@ -53,7 +63,8 @@ enum WorkplaceBranchLoader {
 
     private static func loadBranchSnapshot(
         for state: RepositorySyncState,
-        gitService: GitServicing
+        gitService: GitServicing,
+        mode: BranchSnapshotRefreshMode
     ) async -> (RepositoryBranchCacheKey, RepositoryBranchSnapshot?) {
         let key = RepositoryBranchCacheKey(state: state)
 
@@ -61,27 +72,46 @@ enum WorkplaceBranchLoader {
             return (key, nil)
         }
 
-        // 只取主快照:远端跟踪分支没有读取点,多取一次等于每仓库每轮刷新白跑一个 git 进程。
-        let info = await gitService.branchSnapshotInfo(in: state.localPath)
-        guard let info else {
-            return (key, nil)
-        }
-
-        guard Task.isCancelled == false else {
-            return (key, nil)
-        }
-
-        return (
-            key,
-            RepositoryBranchSnapshot(
-                currentBranch: info.currentBranch,
-                branches: normalizedBranches(
-                    info.branches,
-                    currentBranch: info.currentBranch
-                ),
-                status: info.status
+        switch mode {
+        case .statusOnly:
+            guard let status = await gitService.branchStatusSnapshot(in: state.localPath) else {
+                return (key, nil)
+            }
+            guard Task.isCancelled == false else {
+                return (key, nil)
+            }
+            return (
+                key,
+                RepositoryBranchSnapshot(
+                    currentBranch: status.currentBranch,
+                    // 名单由上一轮 full 快照提供;调用方合并时保留 previous.branches。
+                    branches: [],
+                    status: status
+                )
             )
-        )
+        case .full:
+            // 只取主快照:远端跟踪分支没有读取点,多取一次等于每仓库每轮刷新白跑一个 git 进程。
+            let info = await gitService.branchSnapshotInfo(in: state.localPath)
+            guard let info else {
+                return (key, nil)
+            }
+
+            guard Task.isCancelled == false else {
+                return (key, nil)
+            }
+
+            return (
+                key,
+                RepositoryBranchSnapshot(
+                    currentBranch: info.currentBranch,
+                    branches: normalizedBranches(
+                        info.branches,
+                        currentBranch: info.currentBranch
+                    ),
+                    status: info.status
+                )
+            )
+        }
     }
 }
 

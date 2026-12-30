@@ -116,7 +116,7 @@ struct GitProcessRunner {
         process.executableURL = gitURL
         process.arguments = ["config", "--get-all", "credential.helper"]
         process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
-        process.environment = Self.childEnvironment(inherited: ProcessInfo.processInfo.environment)
+        process.environment = Self.cachedBaseChildEnvironment
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
         process.standardError = FileHandle.nullDevice
@@ -187,6 +187,11 @@ struct GitProcessRunner {
         }
         return nil
     }()
+
+    /// 进程级基础环境缓存:继承环境与固定项在进程生命周期内不变,避免每次 git 调用重建整套字典。
+    private static let cachedBaseChildEnvironment: [String: String] = childEnvironment(
+        inherited: ProcessInfo.processInfo.environment
+    )
 
     /// 组装 git 子进程环境(纯函数,便于单测——不碰进程级 setenv)。先剥继承的 git 覆盖变量,再合并注入项,最后写死安全/分类固定项。
     static func childEnvironment(
@@ -260,10 +265,14 @@ struct GitProcessRunner {
         process.arguments = await Self.resolvedGlobalConfigurationArguments() + arguments
         process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
 
-        process.environment = Self.childEnvironment(
-            inherited: ProcessInfo.processInfo.environment,
-            additional: additionalEnvironment
-        )
+        // 绝大多数调用 additionalEnvironment 为空:复用进程级缓存的环境字典(原先每次调用拷贝并
+        // 过滤整个 ProcessInfo.environment);带注入项(测试配置隔离)时才走完整纯函数重建。
+        process.environment = additionalEnvironment.isEmpty
+            ? Self.cachedBaseChildEnvironment
+            : Self.childEnvironment(
+                inherited: ProcessInfo.processInfo.environment,
+                additional: additionalEnvironment
+            )
 
         let stdoutPipe = captureStdout ? Pipe() : nil
         let stderrPipe = captureStderr ? Pipe() : nil
